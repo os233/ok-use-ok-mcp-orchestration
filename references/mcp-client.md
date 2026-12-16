@@ -1,114 +1,58 @@
-# ok-script MCP 连接方式
+# 连接与命令
 
-## 优先方式：原生工具
-
-当前 CodeBuddy 会话若已注入 `mcp__ok-nte__*`，直接调用这些工具，不需要命令行客户端。新会话才会注入工具；旧会话不会动态获得新工具。
-
-## 兜底方式：仓库自带客户端
-
-仓库提供 `tools/mcp/_mcpx.py`（仅标准库，兼容 SSE 响应）。skill 自带 `scripts/mcp_cli.py` 是对它的薄封装。
-
-在仓库根目录执行：
+在目标项目根目录运行。将 `$cli` 指向当前加载的 skill。以下示例适用于仓库副本和 PowerShell 7.3+ 的标准原生参数传递模式。
 
 ```powershell
-.\.venv\Scripts\python.exe <skill>\scripts\mcp_cli.py --project . status
-.\.venv\Scripts\python.exe <skill>\scripts\mcp_cli.py --project . tools
-.\.venv\Scripts\python.exe <skill>\scripts\mcp_cli.py --project . tasks
-.\.venv\Scripts\python.exe <skill>\scripts\mcp_cli.py --project . call get_run_status '{"run_id":"..."}'
-.\.venv\Scripts\python.exe <skill>\scripts\mcp_cli.py --project . run-task src/tasks/BankEntrancePath.py --wait
-.\.venv\Scripts\python.exe <skill>\scripts\mcp_cli.py --project . run-code path\to\probe.py --wait
+$cli = '.\.agents\skills\ok-use-ok-mcp-orchestration\scripts\mcp_cli.py'
+.\.venv\Scripts\python.exe $cli --project . preflight
+.\.venv\Scripts\python.exe $cli --project . preflight --check-mcp
+.\.venv\Scripts\python.exe $cli --project . tools
+.\.venv\Scripts\python.exe $cli --project . tasks --grep Anomaly
+.\.venv\Scripts\python.exe $cli --project . assert-idle --check-mcp
 ```
 
-`status` 只读 `logs/mcp/connection.json`，输出 `pid` 与去掉 token 的 URL，用于会话开始时记录版本基线。`call` 可直接调用任意工具，参数必须是 JSON 对象。
+## 连接与证据范围
 
-### PowerShell 引号规则
+- `status` 看连接文件，`preflight` 另列本地 run、Git HEAD、工作区状态、项目版本和 CLI 环境安装版本。二者都不能证明服务在线。未带 `--check-mcp` 的 `assert-idle` 只检查本地记录。
+- 在线命令要求目标环境提供 `ok.core.mcp_server.discover_mcp_servers`，项目提供 `tools/mcp/_mcpx.py`。CLI 使用默认 `logs/mcp` 目录。版本或目录不兼容时，改用目标项目原生工具并按其实例记录核对。没有足够证据时只观察。
+- 框架从 `connections/<pid>-<port>.json` 和兼容快照 `connection.json` 发现服务，校验监听端口、PID 和可用的进程启动时间。CLI 要求唯一有效实例且项目目录匹配。若已设置 `MCP_CONNECTION`，其 PID、URL、令牌必须与发现结果一致。不要打印整个记录或写死端口。
+- 无在线实例时先核对 GUI 和项目启动约定。只有在授权启动该项目开发服务时才考虑 `.\.venv\Scripts\python.exe -m ok mcp --config src.config:config --port 0`。同项目 GUI 可能替换控制台服务。重启后重新预检。
+- `--check-mcp` 复核工具列表、活跃 ID 和额外指定的 ID。`historical_runs` 仅表示记录早于当前进程。`unknown_runs` 或 `mcp_error` 均阻止交接。框架没有全局列举所有活动任务的工具，检查结果存在时间窗口。
 
-单引号内直接写双引号，不要在双引号前加反斜杠：
+## 选对执行入口
+
+原生工具可先用 `list_skills` 和 `get_skill` 读取已安装版本的相关说明。按 `list_tasks` 的真实 `task_id` 选择注册任务。`tasks --grep` 对任务描述做不区分大小写的筛选。
+
+| 目标 | 方法与约束 |
+|---|---|
+| 单次观察或探针 | `run-code` 读取 UTF-8 文件。`self` 是新的 BaseTask，可用 `get_task(task_id)` 获取注册实例。跳过起始状态验证，片段仍可发输入。末尾表达式结果见本地 `status.json` |
+| 更新已注册任务 | `call reload_tasks` 后等待对应 ID 成功。省略 `task_ids` 会重载全部，空列表不选任何任务。同模块和插件可能一同更新。失败时旧实现仍在 |
+| 运行完整流程 | `run-task` 文件需在模块内定义 `class Task(BaseTask)`，同步实现 `reset_to_start`、`verify_start_state`、`run`。普通注册任务可通过 GUI 或符合契约的薄入口调用，避免复制业务逻辑 |
+
+下面是独立示例，按需选用。将示例 ID 和文件替换为已核对的目标。每个提交都要单独等到终态再做下一步。
 
 ```powershell
-# 正例
-.\.venv\Scripts\python.exe <skill>\scripts\mcp_cli.py --project . call reload_tasks '{"task_ids":["src.tasks.AnomalyTask.AnomalyTask"]}'
-
-# 反例：PowerShell 会把反斜杠原样传给 Python，json.loads 报 Expecting property name
-.\.venv\Scripts\python.exe <skill>\scripts\mcp_cli.py --project . call reload_tasks '{\"task_ids\":[\"src.tasks.AnomalyTask.AnomalyTask\"]}'
+.\.venv\Scripts\python.exe $cli call reload_tasks '{"task_ids":["src.tasks.Example.Example"]}'
+.\.venv\Scripts\python.exe $cli run-code logs\mcp\observations\probe.py --wait --stall-timeout 90
+.\.venv\Scripts\python.exe $cli run-task logs\mcp\observations\entry.py --wait --timeout 600
 ```
 
-### tasks 输出过滤
+修改未随任务模块重载的基类、外部 helper 或注册配置后，需要按项目约定重启所属运行时。用行为探针验证实例实际执行的逻辑。`inspect.getsource` 可能只读到更新后的磁盘文件。
 
-`tasks` 会打印全部任务，直接读会占满上下文。用新增的 `--grep` 只保留匹配项；客户端先尝试解析 JSON 数组，失败时退回按对象块过滤：
+## 等待、停止和验收
 
 ```powershell
-.\.venv\Scripts\python.exe <skill>\scripts\mcp_cli.py --project . tasks --grep Anomaly
+$run = '替换为真实ID'
+$payload = @{run_id=$run} | ConvertTo-Json -Compress
+.\.venv\Scripts\python.exe $cli call get_run_status $payload
+.\.venv\Scripts\python.exe $cli wait $run --timeout 600 --poll-interval 5 --stall-timeout 90
+# 仅在确需中止获授权的任务时运行
+.\.venv\Scripts\python.exe $cli call stop_task $payload
+.\.venv\Scripts\python.exe $cli wait $run
+.\.venv\Scripts\python.exe $cli assert-idle --check-mcp --run-id $run
 ```
 
-### 截图落盘与局部裁剪
-
-不要把 ok-use 的整张 base64 截图直接读进上下文。优先让 MCP 落盘，再用 PIL 裁剪：
-
-```powershell
-.\.venv\Scripts\python.exe <skill>\scripts\mcp_cli.py --project . shot
-# 输出示例：{"path": "...\\logs\\mcp\\observations\\<id>.png", "width": 1920, "height": 1080}
-
-.\.venv\Scripts\python.exe -c "from PIL import Image; im=Image.open(r'logs/mcp/observations/<id>.png'); im.crop((0,120,700,900)).save(r'logs/mcp/observations/crop.png')"
-```
-
-然后只 `read_file` 裁剪后的小图。ok-use 直接 `screenshot` 时把 `max_size` 压到 900 以内。
-
-### 重载并验证代码生效
-
-改完任务代码后：
-
-```powershell
-.\.venv\Scripts\python.exe <skill>\scripts\mcp_cli.py --project . call reload_tasks '{"task_ids":["src.tasks.AnomalyTask.AnomalyTask"]}'
-.\.venv\Scripts\python.exe <skill>\scripts\mcp_cli.py --project . wait <reload_run_id> --timeout 60
-```
-
-再在 `run_code` 里断言新代码真的加载：
-
-```python
-import inspect
-
-t = self.get_task("src.tasks.AnomalyTask.AnomalyTask")
-if "_tap_interac" not in inspect.getsource(t.do_combat_and_claim):
-    raise RuntimeError("stale module cache; reload failed")
-```
-
-### 长任务异步轮询
-
-预计超过 10 分钟的 run 不要用 `--wait`（默认等待上限约 600 秒），提交后轮询：
-
-```powershell
-# 提交，不带 --wait，立即拿到 run_id
-.\.venv\Scripts\python.exe <skill>\scripts\mcp_cli.py --project . run-code logs\mcp\observations\probe_run.py
-
-# 每 60 到 150 秒查一次
-.\.venv\Scripts\python.exe <skill>\scripts\mcp_cli.py --project . call get_run_status '{"run_id":"<run_id>"}'
-```
-
-轮询期间不要用 ok-use 操作游戏；只在终态后接管验收。需要中止时 `call stop_task '{"run_id":"<run_id>"}'` 并等终态。
-
-## 连接文件与端口
-
-- 连接信息在项目根目录 `logs/mcp/connection.json`，含 `url` / `token` / `pid` / `project_directory`。
-- 端口可能是 8765 或 8766（占用时会顺延），一律以连接文件为准；不要写死端口。
-- `connection.json` 是兼容快照，服务停止后可能过期；确认 URL 可达且 `pid` 进程仍存在再使用。
-- token 只用于本地 HTTP 请求；禁止回显到对话、日志或文件。
-- 项目 pyproject 排除了 ok-script 的 mcp 依赖，但环境中已有 `mcp` 包且服务可运行时，不必改动依赖。
-- 会话开始时记录 ok-script 版本（`pyproject.toml` / `uv.lock`）、git HEAD 与 MCP pid。上游 2026-12-05 升到 3.0.18 并改过 MCP 就绪判定；版本变化后必须重新跑探针回归，不要把旧版本经验当当前事实。
-
-## 无连接文件时
-
-按项目方式启动开发服务，再从连接文件发现地址：
-
-```powershell
-.\.venv\Scripts\python.exe -m ok mcp --config src.config:config --port 0
-```
-
-GUI 中 MCP 默认关闭；开启 GUI 实例会关闭同项目 console 实例的 MCP 服务。需要同时用 GUI 和 MCP 时，按项目文档使用独立入口。
-
-## 状态与产物
-
-- 状态：`queued` / `running` / `stopping` 非终态；`succeeded` / `failed` / `cancelled` 为终态。
-- 产物在 `logs/mcp/<run_id>/`：`source.py`、`run.log`、`status.json` 及任务自定义文件。
-- `run_id` 只属于当前进程；重启 MCP 后旧 ID 不再有效。
-- 控制台编码可能导致中文乱码；客户端脚本已把 stdout 设为 UTF-8。
+- `wait` 和 `--wait` 默认每 5 秒查询，等待预算 600 秒，停滞检测默认关闭。状态、phase 或日志大小和修改时间变化都会重置停滞计时。长任务可单独查询，避免把正常静默误判为卡死。单次网络调用也会耗时。
+- 退出码 0 表示命令完成，未等待时只表示调用返回。1 表示请求或本地读取出错。2 表示检查未通过或参数错误。3 表示等待超时或停滞，任务可能仍在执行。4 表示等待到失败或取消。旧 `--force` 仍执行检查。
+- 提交加 `--wait` 会依次输出提交和等待两个 JSON 对象。按 `run_id` 查 `logs/mcp/<run_id>/status.json` 和 `run.log`。CLI 对常用 run 和截图只给摘要，其他通用 `call` 结果可能含本机信息，分享前筛选。
+- `shot` 落盘并显示来源、尺寸、`captured_at` 与 `cached` 等可用字段。运行中可能只有缓存帧。实时结果另用 ok-use 在同一目标窗口核实。详见 [交接与恢复](handoff.md)。
