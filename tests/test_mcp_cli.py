@@ -331,5 +331,141 @@ class TestMcpCli(unittest.TestCase):
         self.assertEqual(mcp_cli.filter_tasks(row, "beta"), [])
 
 
+class TestStandaloneTransport(unittest.TestCase):
+    """Exercise real CLI dispatch without a project helper, network or desktop."""
+
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name)
+        (self.root / "logs/mcp").mkdir(parents=True)
+        self.server = {"url": "http://127.0.0.1:8521/mcp", "token": "PRIVATE", "pid": 42}
+        self.enterContext(patch.object(mcp_cli, "live_server", return_value=self.server))
+        self.http = self.enterContext(patch("http.client.HTTPConnection"))
+        self.conn = self.http.return_value
+        self.requests = []
+        self.conn.request.side_effect = self.request
+        self.conn.getresponse.side_effect = self.response
+        self.result = {"structuredContent": {"result": [{"task_id": "A"}, {"task_id": "B"}]}}
+        self.failure = None
+
+    def request(self, method, path, body=None, headers=None):
+        self.assertEqual(path, "/mcp")
+        self.assertEqual(headers["Authorization"], "Bearer PRIVATE")
+        self.requests.append((method, json.loads(body) if body else {}, headers.copy()))
+
+    def response(self):
+        method, message, _ = self.requests[-1]
+        response = Mock(status=200)
+        response.getheader.side_effect = lambda key, default=None: {
+            "mcp-session-id": "session",
+            "content-type": "application/json",
+        }.get(key.lower(), default)
+        if method == "DELETE" or "id" not in message:
+            response.status = 202
+            response.read.return_value = b""
+            return response
+        reply = {"jsonrpc": "2.0", "id": message["id"]}
+        if message["method"] == "initialize":
+            reply["result"] = {"protocolVersion": "2025-06-18"}
+        elif message["method"] == "tools/list":
+            reply["result"] = {"tools": [{"name": "get_run_status"}]}
+        elif self.failure:
+            raise self.failure
+        else:
+            reply["result"] = self.result
+        response.read.return_value = json.dumps(reply).encode()
+        return response
+
+    def invoke(self, *args):
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            rc = mcp_cli.main(["--project", str(self.root), *args])
+        self.assertNotIn("PRIVATE", out.getvalue())
+        return rc, json.loads(out.getvalue())
+
+    def test_preflight_without_project_helper(self):
+        rc, result = self.invoke("preflight", "--check-mcp")
+        self.assertTrue(result["ready_for_baseline"], result)
+        self.assertEqual(rc, 0)
+        self.assertEqual(self.http.call_args.args[:2], ("127.0.0.1", 8521))
+        self.assertEqual(
+            [m.get("method") for _, m, _ in self.requests[:-1]],
+            ["initialize", "notifications/initialized", "tools/list"],
+        )
+        for _, _, headers in self.requests[1:]:
+            normalized = {k.lower(): v for k, v in headers.items()}
+            self.assertEqual(normalized["mcp-session-id"], "session")
+            self.assertEqual(normalized["mcp-protocol-version"], "2025-06-18")
+        self.assertEqual(self.requests[-1][0], "DELETE")
+
+    def test_structured_list_and_legacy_text_blocks(self):
+        for result in (
+            self.result,
+            {"content": [{"type": "text", "text": json.dumps({"task_id": i})} for i in ("A", "B")]},
+        ):
+            with self.subTest(result=result):
+                self.result = result
+                self.assertEqual(self.invoke("tasks", "--grep", "B"), (0, [{"task_id": "B"}]))
+
+    def test_sse_ignores_notifications_and_matches_request_id(self):
+        """Older servers may send progress before the actual reply."""
+        stream = io.BytesIO(
+            b": heartbeat\n\nid: 1\ndata: \n\n"
+            b'data: {"jsonrpc":"2.0","method":"notifications/progress"}\n\n'
+            b'data: {"jsonrpc":"2.0","id":2,\n'
+            b'data: "result":{"content":[{"type":"text","text":"[]"}]}}\n\n'
+        )
+        stream.status = 200
+        stream.getheader = lambda *args: "text/event-stream; charset=utf-8"
+
+        def respond():
+            if self.requests[-1][1].get("method") == "tools/call":
+                return stream
+            return self.response()
+
+        self.conn.getresponse.side_effect = respond
+        self.assertEqual(self.invoke("tasks"), (0, []))
+
+    def test_redirect_cannot_forward_credentials(self):
+        """No follow-up request may carry the token to a redirected location."""
+        self.conn.getresponse.side_effect = None
+        self.conn.getresponse.return_value = Mock(status=307)
+        rc, report = self.invoke("preflight", "--check-mcp")
+        self.assertEqual(rc, 2)
+        self.assertEqual(report["mcp_error"], "http_307")
+        self.assertEqual(len(self.requests), 1)
+
+    def test_bad_response_id_cannot_confirm_idle(self):
+        def respond():
+            response = self.response()
+            if self.requests[-1][1].get("method") == "tools/list":
+                response.read.return_value = (
+                    b'{"jsonrpc":"2.0","id":99,"result":{"tools":[{"name":"get_run_status"}]}}'
+                )
+            return response
+
+        self.conn.getresponse.side_effect = respond
+        rc, report = self.invoke("assert-idle", "--check-mcp")
+        self.assertEqual(rc, 2)
+        self.assertFalse(report["idle"])
+        self.assertEqual(report["mcp_error"], "unexpected_rpc_response")
+
+    def test_error_response_never_exposes_tool_output(self):
+        self.result = {"isError": True, "content": [{"type": "text", "text": "PRIVATE"}]}
+        with self.assertRaises(RuntimeError) as error:
+            self.invoke("call", "run_code", '{"source":"pass"}')
+        self.assertNotIn("PRIVATE", str(error.exception))
+        self.assertEqual(self.requests[-1][0], "DELETE")
+
+    def test_disconnected_submission_is_not_replayed(self):
+        self.failure = ConnectionResetError()
+        with self.assertRaises((OSError, RuntimeError)):
+            self.invoke("call", "reload_tasks", "{}")
+        calls = [m for _, m, _ in self.requests if m.get("method") == "tools/call"]
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(calls[0]["params"], {"name": "reload_tasks", "arguments": {}})
+
+
 if __name__ == "__main__":
     unittest.main()

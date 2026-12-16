@@ -10,11 +10,11 @@
 
 > 用 ok-use 核对当前界面，再用 MCP 验收指定任务。只允许后台操作，结束后说明可见结果和未验证项。
 
-从 [SKILL.md](SKILL.md) 开始。只读观察可单用 ok-use。执行任务需要可用的项目 MCP。CLI 的在线功能依赖目标环境中的 ok-script 实例发现接口及项目的 `tools/mcp/_mcpx.py`。离线检查和单元测试只需 Python 3.12 标准库。
+从 [SKILL.md](SKILL.md) 开始。只读观察可单用 ok-use。执行任务需要可用的项目 MCP。CLI 使用目标环境中的 ok-script 实例发现接口，通过 Python 标准库直连本机 MCP。项目无需提供 `tools/mcp/_mcpx.py`。离线检查和单元测试只需 Python 3.12 标准库。
 
 ```powershell
-# 在项目根目录检查本地状态
-$skill = '.\.agents\skills\ok-use-ok-mcp-orchestration'
+# 在目标项目根目录执行。这里以 Codex 用户级安装为例
+$skill = Join-Path $HOME '.codex\skills\ok-use-ok-mcp-orchestration'
 .\.venv\Scripts\python.exe "$skill\scripts\mcp_cli.py" --project . preflight
 # 单独运行 skill 测试
 .\.venv\Scripts\python.exe -m unittest discover -s "$skill\tests" -p "test*.py"

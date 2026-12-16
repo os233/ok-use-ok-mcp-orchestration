@@ -1,7 +1,7 @@
 """Coordinate ok-use handoffs with a project's ok-script MCP instance."""
 
 import argparse
-import importlib.util
+import http.client
 import io
 import json
 import math
@@ -10,7 +10,7 @@ import re
 import subprocess
 import sys
 import time
-from contextlib import redirect_stderr, redirect_stdout
+from contextlib import closing, redirect_stderr, redirect_stdout
 from datetime import datetime
 from importlib import metadata
 from pathlib import Path
@@ -246,24 +246,130 @@ def live_server(root):
     return server
 
 
+class McpError(RuntimeError):
+    """Safe error code without the server's response body or request details."""
+
+
+class LocalMcpClient:
+    """One CLI invocation, one verified ok-script session, no automatic replay."""
+
+    def __init__(self, server):
+        url = urlsplit(server["url"])
+        if url.hostname != "127.0.0.1" or url.path != "/mcp" or not url.port:
+            raise McpError("invalid_local_endpoint")
+        self.port = url.port
+        self.connection = {
+            "exists": True,
+            "pid": server["pid"],
+            "pid_alive": True,
+            "url": safe_url(server["url"]),
+            "process_start_time": server.get("process_start_time"),
+        }
+        self.headers = {
+            "Authorization": "Bearer " + server["token"],
+            "Content-Type": "application/json",
+            "Accept": "application/json, text/event-stream",
+        }
+        self.request_id = 0
+
+    def initialize(self):
+        result = self._rpc(
+            "initialize",
+            {
+                "protocolVersion": "2025-06-18",
+                "capabilities": {},
+                "clientInfo": {"name": "ok-use-ok-mcp-orchestration", "version": "1"},
+            },
+        )
+        version = result.get("protocolVersion")
+        if version not in ("2025-03-26", "2025-06-18", "2025-11-25"):
+            raise McpError("unsupported_protocol")
+        self.headers["MCP-Protocol-Version"] = version
+        self._rpc("notifications/initialized")
+
+    def _rpc(self, method, params=None):
+        message = {"jsonrpc": "2.0", "method": method}
+        if params is not None:
+            message["params"] = params
+        if method != "notifications/initialized":
+            self.request_id += 1
+            message["id"] = self.request_id
+        timeout = 180 if method == "tools/call" else 20
+        with closing(http.client.HTTPConnection("127.0.0.1", self.port, timeout=timeout)) as conn:
+            conn.request("POST", "/mcp", json.dumps(message).encode(), self.headers)
+            response = conn.getresponse()
+            if not 200 <= response.status < 300:
+                raise McpError(f"http_{response.status}")
+            if method == "initialize":
+                session = response.getheader("Mcp-Session-Id")
+                if session:
+                    self.headers["Mcp-Session-Id"] = session
+            if "id" not in message:
+                response.read()
+                return None
+            if response.getheader("Content-Type", "").startswith("text/event-stream"):
+                reply = self._event_reply(response)
+            else:
+                reply = json.loads(response.read())
+        if not isinstance(reply, dict) or reply.get("id") != self.request_id:
+            raise McpError("unexpected_rpc_response")
+        if "error" in reply or not isinstance(reply.get("result"), dict):
+            raise McpError("rpc_error")
+        return reply["result"]
+
+    def _event_reply(self, response):
+        """Older servers may send notifications before the matching response."""
+        data = []
+        for line in response:
+            if line.startswith(b"data:"):
+                data.append(line[5:].strip())
+            elif not line.strip() and data:
+                payload = b"\n".join(data).strip()
+                data.clear()
+                if not payload:
+                    continue
+                event = json.loads(payload)
+                if isinstance(event, dict) and event.get("id") == self.request_id:
+                    return event
+        raise McpError("missing_rpc_response")
+
+    def tools(self):
+        return [tool["name"] for tool in self._rpc("tools/list", {})["tools"]]
+
+    def call(self, name, args):
+        result = self._rpc("tools/call", {"name": name, "arguments": args})
+        if result.get("isError"):
+            raise McpError("tool_error")
+        structured = result.get("structuredContent")
+        if structured is not None:
+            if isinstance(structured, dict) and set(structured) == {"result"}:
+                return structured["result"]
+            return structured
+        text = "\n".join(c["text"] for c in result["content"] if c["type"] == "text")
+        if not text and name in {"list_tasks", "list_skills"}:
+            return []
+        return unwrap_payload({"text": text})
+
+    def close(self):
+        if "Mcp-Session-Id" not in self.headers:
+            return
+        try:
+            with closing(http.client.HTTPConnection("127.0.0.1", self.port, timeout=5)) as conn:
+                conn.request("DELETE", "/mcp", headers=self.headers)
+                response = conn.getresponse()
+                if response.status not in (200, 202, 204, 404, 405):
+                    raise McpError("session_cleanup_failed")
+        except (OSError, http.client.HTTPException, McpError):
+            print("MCP session cleanup unconfirmed", file=sys.stderr)
+
+
 def load_mcpx(root):
-    """Pin the project helper to the record that was checked for this invocation."""
-    path = Path(root, "tools", "mcp", "_mcpx.py")
-    if not path.is_file():
-        raise SystemExit("missing tools/mcp/_mcpx.py")
-    server = live_server(root)
-    spec = importlib.util.spec_from_file_location("_mcpx", path)
-    client = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(client)
-    client.CFG_PATH = server["connection_file"]
-    client.connection = {
-        "exists": True,
-        "pid": server["pid"],
-        "pid_alive": True,
-        "url": safe_url(server["url"]),
-        "process_start_time": server.get("process_start_time"),
-    }
-    client.init()
+    client = LocalMcpClient(live_server(root))
+    try:
+        client.initialize()
+    except (OSError, http.client.HTTPException, ValueError, McpError):
+        client.close()
+        raise
     return client
 
 
@@ -508,11 +614,24 @@ def inspect_runs(root, args):
                 raise SystemExit("missing get_run_status")
             report.update(mcp_reachable=True, connection=client.connection, tool_count=len(tools))
         runs = checked_runs(root, client, getattr(args, "run_id", None))
-    except (SystemExit, ImportError, OSError, RuntimeError, ValueError, KeyError) as exc:
-        report["mcp_error"] = str(exc) if isinstance(exc, SystemExit) else type(exc).__name__
+    except (
+        SystemExit,
+        ImportError,
+        OSError,
+        http.client.HTTPException,
+        RuntimeError,
+        ValueError,
+        KeyError,
+    ) as exc:
+        report["mcp_error"] = (
+            str(exc) if isinstance(exc, (SystemExit, McpError)) else type(exc).__name__
+        )
         if online:
             report.setdefault("mcp_reachable", False)
         runs = scan_local_runs(root)
+    finally:
+        if client is not None:
+            client.close()
     confirmed = idle(runs) and "mcp_error" not in report and Path(root, "logs", "mcp").is_dir()
     if args.cmd == "assert-idle":
         show({**report, **runs, "idle": confirmed})
@@ -561,7 +680,11 @@ def main(argv=None):
     if args.cmd == "retro-init":
         return write_retro(root, args)
 
-    client = load_mcpx(root)
+    with closing(load_mcpx(root)) as client:
+        return run_online(client, root, args)
+
+
+def run_online(client, root, args):
     if args.cmd == "tools":
         show(client.tools())
         return 0
@@ -606,6 +729,16 @@ if __name__ == "__main__":
     sys.stdout.reconfigure(encoding="utf-8")
     try:
         raise SystemExit(main())
-    except (ImportError, OSError, RuntimeError, ValueError, KeyError) as error:
+    except McpError as error:
+        show({"error": str(error), "detail": "check run state before retrying"})
+        raise SystemExit(1) from None
+    except (
+        ImportError,
+        OSError,
+        http.client.HTTPException,
+        RuntimeError,
+        ValueError,
+        KeyError,
+    ) as error:
         show({"error": type(error).__name__, "detail": "check project, instance and run locally"})
         raise SystemExit(1) from None

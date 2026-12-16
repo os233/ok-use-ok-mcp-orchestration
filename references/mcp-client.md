@@ -1,9 +1,9 @@
 # 连接与命令
 
-在目标项目根目录运行。将 `$cli` 指向当前加载的 skill。以下示例适用于仓库副本和 PowerShell 7.3+ 的标准原生参数传递模式。
+在目标项目根目录运行。`$cli` 指向宿主实际加载的 skill，`--project` 指向要检查的仓库。下例使用 Codex 用户级安装和 PowerShell 7.3+ 标准原生参数传递模式。使用 CodeBuddy 或项目副本时，将 `.codex` 换成 `.codebuddy` 或改用项目内的 `.\.agents\skills\...` 路径。
 
 ```powershell
-$cli = '.\.agents\skills\ok-use-ok-mcp-orchestration\scripts\mcp_cli.py'
+$cli = Join-Path $HOME '.codex\skills\ok-use-ok-mcp-orchestration\scripts\mcp_cli.py'
 .\.venv\Scripts\python.exe $cli --project . preflight
 .\.venv\Scripts\python.exe $cli --project . preflight --check-mcp
 .\.venv\Scripts\python.exe $cli --project . tools
@@ -14,10 +14,22 @@ $cli = '.\.agents\skills\ok-use-ok-mcp-orchestration\scripts\mcp_cli.py'
 ## 连接与证据范围
 
 - `status` 看连接文件，`preflight` 另列本地 run、Git HEAD、工作区状态、项目版本和 CLI 环境安装版本。二者都不能证明服务在线。未带 `--check-mcp` 的 `assert-idle` 只检查本地记录。
-- 在线命令要求目标环境提供 `ok.core.mcp_server.discover_mcp_servers`，项目提供 `tools/mcp/_mcpx.py`。CLI 使用默认 `logs/mcp` 目录。版本或目录不兼容时，改用目标项目原生工具并按其实例记录核对。没有足够证据时只观察。
+- 在线命令使用目标环境的 `ok.core.mcp_server.discover_mcp_servers` 和默认 `logs/mcp` 目录。CLI 内置连接逻辑，即使项目存在 `tools/mcp/_mcpx.py` 也不加载。版本或目录不兼容时，改用目标项目原生工具并按其实例记录核对。没有足够证据时只观察。
 - 框架从 `connections/<pid>-<port>.json` 和兼容快照 `connection.json` 发现服务，校验监听端口、PID 和可用的进程启动时间。CLI 要求唯一有效实例且项目目录匹配。若已设置 `MCP_CONNECTION`，其 PID、URL、令牌必须与发现结果一致。不要打印整个记录或写死端口。
 - 无在线实例时先核对 GUI 和项目启动约定。只有在授权启动该项目开发服务时才考虑 `.\.venv\Scripts\python.exe -m ok mcp --config src.config:config --port 0`。同项目 GUI 可能替换控制台服务。重启后重新预检。
 - `--check-mcp` 复核工具列表、活跃 ID 和额外指定的 ID。`historical_runs` 仅表示记录早于当前进程。`unknown_runs` 或 `mcp_error` 均阻止交接。框架没有全局列举所有活动任务的工具，检查结果存在时间窗口。
+
+## 连接异常时怎么处理
+
+每条在线命令会建立独立会话，只连接已核实的 `127.0.0.1` 上的 `/mcp`，不走系统代理、不跟随重定向。支持 JSON 和 SSE 响应。命令结束时尝试释放会话。已提交的 run 由服务进程管理，可用下一条命令继续查询。
+
+| 现象 | 下一步 |
+|---|---|
+| `missing tools/mcp/_mcpx.py` | 检查 `$cli` 是否还指向旧版副本。切换到新版 skill 后重新预检，无需复制项目脚本 |
+| `no_live_instance` | 检查目标项目和运行环境，确认服务已启用且当前进程能核实监听端口。旧连接文件可能仍存在 |
+| `ambiguous_instances`、`project_mismatch` 或 `connection_mismatch` | 核实项目、并存实例和 `MCP_CONNECTION` 指向。不要选择第一个端口试跑 |
+| `http_401`、`http_403`、`http_404` | 检查服务是否重启、连接记录或会话是否过期。重新预检，不打印令牌 |
+| `rpc_error`、`tool_error`、断线或响应 ID 异常 | 核对工具参数、本地 run 记录和实际画面。CLI 不自动重发提交。查不到结果时保留现场，避免重复扣费 |
 
 ## 选对执行入口
 
