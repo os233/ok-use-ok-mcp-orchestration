@@ -1,6 +1,6 @@
 # 连接与命令
 
-在目标项目根目录运行。`$cli` 指向宿主实际加载的 skill，`--project` 指向要检查的仓库。下例使用 Codex 用户级安装和 PowerShell 7.3+ 标准原生参数传递模式。使用 CodeBuddy 或项目副本时，将 `.codex` 换成 `.codebuddy` 或改用项目内的 `.\.agents\skills\...` 路径。
+在目标项目根目录运行。`$cli` 指向宿主实际加载的 skill，`--project` 指向要检查的仓库。使用 `--args-file` 可兼容 Windows PowerShell 5.1 与 7.3+。使用 CodeBuddy 或项目副本时，将 `.codex` 换成 `.codebuddy` 或改用项目内的 `.\.agents\skills\...` 路径。
 
 ```powershell
 $cli = Join-Path $HOME '.codex\skills\ok-use-ok-mcp-orchestration\scripts\mcp_cli.py'
@@ -14,7 +14,7 @@ $cli = Join-Path $HOME '.codex\skills\ok-use-ok-mcp-orchestration\scripts\mcp_cl
 ## 连接与证据范围
 
 - `status` 看连接文件，`preflight` 另列本地 run、Git HEAD、工作区状态、项目版本和 CLI 环境安装版本。二者都不能证明服务在线。未带 `--check-mcp` 的 `assert-idle` 只检查本地记录。
-- 在线命令使用目标环境的 `ok.core.mcp_server.discover_mcp_servers` 和默认 `logs/mcp` 目录。CLI 内置连接逻辑，即使项目存在 `tools/mcp/_mcpx.py` 也不加载。版本或目录不兼容时，改用目标项目原生工具并按其实例记录核对。没有足够证据时只观察。
+- 在线命令使用目标环境的 `ok.core.mcp_server.discover_mcp_servers` 和默认 `logs/mcp` 目录，可通过 `--artifact-dir` 指定自定义产物目录。CLI 内置连接逻辑，即使项目存在 `tools/mcp/_mcpx.py` 也不加载。版本或目录不兼容时，改用目标项目原生工具并按其实例记录核对。没有足够证据时只观察。
 - 框架从 `connections/<pid>-<port>.json` 和兼容快照 `connection.json` 发现服务，校验监听端口、PID 和可用的进程启动时间。CLI 要求唯一有效实例且项目目录匹配。若已设置 `MCP_CONNECTION`，其 PID、URL、令牌必须与发现结果一致。不要打印整个记录或写死端口。
 - 无在线实例时先核对 GUI 和项目启动约定。只有在授权启动该项目开发服务时才考虑 `.\.venv\Scripts\python.exe -m ok mcp --config src.config:config --port 0`。同项目 GUI 可能替换控制台服务。重启后重新预检。
 - `--check-mcp` 复核工具列表、活跃 ID 和额外指定的 ID。`historical_runs` 仅表示记录早于当前进程。`unknown_runs` 或 `mcp_error` 均阻止交接。框架没有全局列举所有活动任务的工具，检查结果存在时间窗口。
@@ -28,18 +28,19 @@ $cli = Join-Path $HOME '.codex\skills\ok-use-ok-mcp-orchestration\scripts\mcp_cl
 | `missing tools/mcp/_mcpx.py` | 检查 `$cli` 是否还指向旧版副本。切换到新版 skill 后重新预检，无需复制项目脚本 |
 | `no_live_instance` | 检查目标项目和运行环境，确认服务已启用且当前进程能核实监听端口。旧连接文件可能仍存在 |
 | `ambiguous_instances`、`project_mismatch` 或 `connection_mismatch` | 核实项目、并存实例和 `MCP_CONNECTION` 指向。不要选择第一个端口试跑 |
+| `connection_changed` | 连接文件在执行期间变化或被替换，CLI 拒绝隐式切换实例；请重新预检 |
 | `http_401`、`http_403`、`http_404` | 检查服务是否重启、连接记录或会话是否过期。重新预检，不打印令牌 |
 | `rpc_error`、`tool_error`、断线或响应 ID 异常 | 核对工具参数、本地 run 记录和实际画面。CLI 不自动重发提交。查不到结果时保留现场，避免重复扣费 |
 
 ## 选对执行入口
 
-原生工具可先用 `list_skills` 和 `get_skill` 读取已安装版本的相关说明。按 `list_tasks` 的真实 `task_id` 选择注册任务。`tasks --grep` 对任务描述做不区分大小写的筛选。
+原生工具可先用 `list_skills` 和 `get_skill` 读取已安装版本的相关说明。按 `list_tasks` 的真实 `task_id` 选择注册任务。`tasks --grep` 对任务记录的全部字段做不区分大小写的子串筛选。
 
 | 目标 | 方法与约束 |
 |---|---|
 | 单次观察或探针 | `run-code` 读取 UTF-8 文件。`self` 是新的 BaseTask，可用 `get_task(task_id)` 获取注册实例。跳过起始状态验证，片段仍可发输入。末尾表达式结果见本地 `status.json` |
 | 更新已注册任务 | `call reload_tasks` 后等待对应 ID 成功。省略 `task_ids` 会重载全部，空列表不选任何任务。同模块和插件可能一同更新。失败时旧实现仍在 |
-| 运行完整流程 | `run-task` 文件需在模块内定义 `class Task(BaseTask)`，同步实现 `reset_to_start`、`verify_start_state`、`run`。普通注册任务可通过 GUI 或符合契约的薄入口调用，避免复制业务逻辑 |
+| 运行完整流程 | `run-task` 文件需在模块内定义非 `TriggerTask` 的 `class Task(BaseTask)`，同步实现 `reset_to_start`、`verify_start_state`、`run`。普通注册任务可通过 GUI 或符合契约的薄入口调用，避免复制业务逻辑 |
 
 下面是独立示例，按需选用。将示例 ID 和文件替换为已核对的目标。每个提交都要单独等到终态再做下一步。
 
@@ -55,16 +56,17 @@ $cli = Join-Path $HOME '.codex\skills\ok-use-ok-mcp-orchestration\scripts\mcp_cl
 
 ```powershell
 $run = '替换为真实ID'
-$payload = @{run_id=$run} | ConvertTo-Json -Compress
-.\.venv\Scripts\python.exe $cli call get_run_status $payload
+# PowerShell 5.1 推荐写入 UTF-8 文件后用 --args-file 传参，避免丢失 JSON 双引号
+@{run_id=$run} | ConvertTo-Json -Compress | Set-Content -Encoding UTF8 payload.json
+.\.venv\Scripts\python.exe $cli call get_run_status --args-file payload.json
 .\.venv\Scripts\python.exe $cli wait $run --timeout 600 --poll-interval 5 --stall-timeout 90
 # 仅在确需中止获授权的任务时运行
-.\.venv\Scripts\python.exe $cli call stop_task $payload
+.\.venv\Scripts\python.exe $cli call stop_task --args-file payload.json
 .\.venv\Scripts\python.exe $cli wait $run
 .\.venv\Scripts\python.exe $cli assert-idle --check-mcp --run-id $run
 ```
 
-- `wait` 和 `--wait` 默认每 5 秒查询，等待预算 600 秒，停滞检测默认关闭。状态、phase 或日志大小和修改时间变化都会重置停滞计时。长任务可单独查询，避免把正常静默误判为卡死。单次网络调用也会耗时。
-- 退出码 0 表示命令完成，未等待时只表示调用返回。1 表示请求或本地读取出错。2 表示检查未通过或参数错误。3 表示等待超时或停滞，任务可能仍在执行。4 表示等待到失败或取消。旧 `--force` 仍执行检查。
+- `wait` 和 `--wait` 默认每 5 秒查询，总等待预算默认 600 秒（剩余预算会透传给单次轮询超时），停滞检测默认关闭。状态、phase 或日志大小和修改时间变化都会重置停滞计时。长任务可单独查询，避免把正常静默误判为卡死。
+- 退出码 `0` 表示命令完成（未等待时仅表示调用返回）；`1` 表示请求、连接或本地读取出错；`2` 表示参数错误（非法 JSON、缺失文件）或安全/空闲检查未通过；`3` 表示等待超时或停滞，任务可能仍在执行；`4` 表示等待到失败或取消。旧 `--force` 仍执行检查。
 - 提交加 `--wait` 会依次输出提交和等待两个 JSON 对象。按 `run_id` 查 `logs/mcp/<run_id>/status.json` 和 `run.log`。CLI 对常用 run 和截图只给摘要，其他通用 `call` 结果可能含本机信息，分享前筛选。
 - `shot` 落盘并显示来源、尺寸、`captured_at` 与 `cached` 等可用字段。运行中可能只有缓存帧。实时结果另用 ok-use 在同一目标窗口核实。详见 [交接与恢复](handoff.md)。

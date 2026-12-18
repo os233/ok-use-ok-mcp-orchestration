@@ -227,7 +227,7 @@ class TestMcpCli(unittest.TestCase):
         """A finished target cannot release a window owned by another run."""
         directory, client, args = self._project()
         (directory / "busy").mkdir()
-        (directory / "busy" / "status.json").write_text('{"state":"running"}')
+        (directory / "busy" / "status.json").write_text('{"run_id":"busy","state":"running"}')
         client.call.side_effect = lambda tool, p: {
             **p,
             "state": "succeeded" if p["run_id"] == "done" else "stopping",
@@ -240,9 +240,10 @@ class TestMcpCli(unittest.TestCase):
         """The generic tool call must not bypass the same check as the shortcuts."""
         directory, client, args = self._project()
         (directory / "busy").mkdir()
-        (directory / "busy" / "status.json").write_text('{"state":"queued"}')
+        (directory / "busy" / "status.json").write_text('{"run_id":"busy","state":"queued"}')
         client.call.return_value = {"run_id": "busy", "state": "running"}
         (directory / "probe.py").write_text("pass")
+        (directory.parents[1] / "task.py").write_text("pass")
         for cmd in [["call", name] for name in ("run_code", "run_task", "reload_tasks")] + [
             ["run-task", "task.py", "--force"],
             ["run-code", "logs/mcp/probe.py"],
@@ -256,13 +257,13 @@ class TestMcpCli(unittest.TestCase):
         directory, client, args = self._project()
         (directory / "old").mkdir()
         path = directory / "old" / "status.json"
-        path.write_text('{"created_at":99,"state":"running"}')
+        path.write_text('{"run_id":"old","created_at":99,"state":"running"}')
         self.assertEqual(self._run_cli(args + ["assert-idle"])[0], 2)
         rc, out = self._run_cli(args + ["assert-idle", "--check-mcp"])
         self.assertEqual(rc, 0)
         self.assertEqual(json.loads(out)["historical_runs"][0]["run_id"], "old")
         client.call.assert_not_called()
-        path.write_text('{"created_at":100,"state":"running"}')
+        path.write_text('{"run_id":"old","created_at":100,"state":"running"}')
         client.call.return_value = {"run_id": "other", "state": "succeeded"}
         self.assertEqual(self._run_cli(args + ["assert-idle", "--check-mcp"])[0], 2)
 
@@ -271,7 +272,12 @@ class TestMcpCli(unittest.TestCase):
         directory, _, args = self._project()
         self.assertEqual(self._run_cli(args + ["assert-idle", "--run-id", "missing"])[0], 2)
         (directory / "bad").mkdir()
-        for content in ["{", "[]", '{"state":"unexpected"}']:
+        for content in [
+            "{",
+            "[]",
+            '{"run_id":"bad","state":"unexpected"}',
+            '{"state":"succeeded"}',
+        ]:
             (directory / "bad" / "status.json").write_text(content)
             self.assertEqual(self._run_cli(args + ["assert-idle"])[0], 2)
 
@@ -329,6 +335,44 @@ class TestMcpCli(unittest.TestCase):
         row = {"task_id": "Alpha"}
         self.assertEqual(mcp_cli.filter_tasks([row, {"task_id": "Beta"}], "alpha"), [row])
         self.assertEqual(mcp_cli.filter_tasks(row, "beta"), [])
+
+    def test_live_server_discovery_and_override_checks(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            server = {"url": "http://127.0.0.1:8521/mcp", "token": "PRIVATE", "pid": 42}
+            with patch("ok.core.mcp_server.discover_mcp_servers", return_value=[]) as disc:
+                with self.assertRaisesRegex(SystemExit, "no_live_instance"):
+                    mcp_cli.live_server(root, artifact_dir="custom/mcp")
+                disc.assert_called_once_with(root, artifact_directory="custom/mcp")
+
+            with patch(
+                "ok.core.mcp_server.discover_mcp_servers", return_value=[server, server]
+            ):
+                with self.assertRaisesRegex(SystemExit, "ambiguous_instances"):
+                    mcp_cli.live_server(root)
+
+            other = {**server, "project_directory": str(root.parent)}
+            with patch("ok.core.mcp_server.discover_mcp_servers", return_value=[other]):
+                with self.assertRaisesRegex(SystemExit, "project_mismatch"):
+                    mcp_cli.live_server(root)
+
+            valid = {**server, "project_directory": str(root)}
+            override = root / "override.json"
+            override.write_text("{bad", encoding="utf-8")
+            with (
+                patch.dict(os.environ, {"MCP_CONNECTION": "override.json"}),
+                patch("ok.core.mcp_server.discover_mcp_servers", return_value=[valid]),
+            ):
+                with self.assertRaisesRegex(SystemExit, "invalid_connection_override"):
+                    mcp_cli.live_server(root)
+
+            override.write_text(json.dumps({**valid, "token": "WRONG"}), encoding="utf-8")
+            with (
+                patch.dict(os.environ, {"MCP_CONNECTION": "override.json"}),
+                patch("ok.core.mcp_server.discover_mcp_servers", return_value=[valid]),
+            ):
+                with self.assertRaisesRegex(SystemExit, "connection_mismatch"):
+                    mcp_cli.live_server(root)
 
 
 class TestStandaloneTransport(unittest.TestCase):
@@ -465,6 +509,76 @@ class TestStandaloneTransport(unittest.TestCase):
         calls = [m for _, m, _ in self.requests if m.get("method") == "tools/call"]
         self.assertEqual(len(calls), 1)
         self.assertEqual(calls[0]["params"], {"name": "reload_tasks", "arguments": {}})
+
+    def test_pinned_connection_file_change_rejected(self):
+        conn_file = self.root / "logs" / "mcp" / "connection.json"
+        conn_file.write_text(json.dumps(self.server), encoding="utf-8")
+        pinned = {**self.server, "connection_file": str(conn_file)}
+        with patch.object(mcp_cli, "live_server", return_value=pinned):
+            conn_file.write_text(json.dumps({**self.server, "token": "OTHER"}), encoding="utf-8")
+            rc, report = self.invoke("preflight", "--check-mcp")
+        self.assertEqual(rc, 2)
+        self.assertEqual(report["mcp_error"], "connection_changed")
+        self.assertEqual(self.requests, [])
+
+    def test_wait_budget_and_args_file_prevalidation(self):
+        ticks = [0.0]
+
+        def slow_status(tool, p, **kw):
+            self.assertEqual(tool, "get_run_status")
+            self.assertLessEqual(kw.get("timeout", 0), 5.0)
+            ticks[0] += 6.0
+            raise TimeoutError("request_timeout")
+
+        fake_client = Mock()
+        fake_client.call.side_effect = slow_status
+        res = mcp_cli.wait_with_stall_detection(
+            fake_client,
+            self.root,
+            "run_1",
+            timeout=5,
+            stall_timeout=0,
+            poll_interval=2,
+            sleep_fn=lambda s: ticks.__setitem__(0, ticks[0] + s),
+            monotonic_fn=lambda: ticks[0],
+        )
+        self.assertTrue(res["timed_out"])
+        self.assertEqual(fake_client.call.call_count, 1)
+
+        args_file = self.root / "payload.json"
+        args_file.write_text('{"run_id":"r-1"}', encoding="utf-8-sig")
+        with patch.object(mcp_cli, "load_mcpx") as mock_load:
+            for bad_cmd in (
+                ["call", "get_run_status", "{bad"],
+                ["call", "get_run_status", "[]"],
+                ["call", "get_run_status", "{}", "--args-file", "payload.json"],
+                ["run-task", "missing.py"],
+                ["run-code", "missing.py"],
+            ):
+                with self.subTest(bad_cmd=bad_cmd):
+                    with contextlib.redirect_stderr(io.StringIO()):
+                        with self.assertRaises(SystemExit) as ctx:
+                            mcp_cli.main(["--project", str(self.root)] + bad_cmd)
+                    self.assertEqual(ctx.exception.code, 2)
+            mock_load.assert_not_called()
+
+        self.result = {"structuredContent": {"run_id": "r-1", "state": "succeeded"}}
+        rc, out = self.invoke("call", "get_run_status", "--args-file", "payload.json")
+        self.assertEqual(rc, 0)
+        self.assertEqual(out["run_id"], "r-1")
+
+        self.result = {"structuredContent": {"run_id": "other", "state": "succeeded"}}
+        with self.assertRaisesRegex(SystemExit, "mismatched run_id"):
+            mcp_cli.main(
+                ["--project", str(self.root), "call", "get_run_status", '{"run_id":"r-1"}']
+            )
+
+        long_topic = "anomaly\nclaim-" + ("x" * 100)
+        rc2, out2 = self.invoke("retro-init", "--topic", long_topic)
+        self.assertEqual(rc2, 0)
+        retro_path = self.root / out2["path"]
+        self.assertLessEqual(len(retro_path.stem), 80)
+        self.assertNotIn("\n", retro_path.read_text(encoding="utf-8").splitlines()[0])
 
 
 if __name__ == "__main__":

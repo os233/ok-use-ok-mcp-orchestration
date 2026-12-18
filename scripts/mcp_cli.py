@@ -19,6 +19,14 @@ from urllib.parse import urlsplit
 ACTIVE_STATES = frozenset({"queued", "running", "stopping"})
 TERMINAL_STATES = frozenset({"succeeded", "failed", "cancelled"})
 SUBMISSIONS = {"run_task", "run_code", "reload_tasks"}
+DEFAULT_ARTIFACT_DIR = "logs/mcp"
+DEFAULT_TIMEOUT = 600
+DEFAULT_STALL_TIMEOUT = 0
+DEFAULT_POLL_INTERVAL = 5.0
+
+
+def _is_positive_finite(value):
+    return type(value) in (int, float) and math.isfinite(value) and value > 0
 
 
 def run_identifier(value):
@@ -28,14 +36,29 @@ def run_identifier(value):
 
 
 def add_wait_options(parser):
-    parser.add_argument("--timeout", type=int, default=600, help="等待上限秒数")
-    parser.add_argument("--stall-timeout", type=int, default=0, help="无进展秒数, 0 禁用")
-    parser.add_argument("--poll-interval", type=float, default=5.0, help="轮询间隔秒数")
+    parser.add_argument("--timeout", type=int, default=DEFAULT_TIMEOUT, help="等待上限秒数")
+    parser.add_argument(
+        "--stall-timeout",
+        type=int,
+        default=DEFAULT_STALL_TIMEOUT,
+        help="无进展秒数, 0 禁用",
+    )
+    parser.add_argument(
+        "--poll-interval",
+        type=float,
+        default=DEFAULT_POLL_INTERVAL,
+        help="轮询间隔秒数",
+    )
 
 
 def build_parser():
     parser = argparse.ArgumentParser(description="ok-script MCP orchestration CLI")
     parser.add_argument("--project", default=".", help="目标项目仓库根目录")
+    parser.add_argument(
+        "--artifact-dir",
+        default=DEFAULT_ARTIFACT_DIR,
+        help="MCP 产物目录 (默认 logs/mcp)",
+    )
     sub = parser.add_subparsers(dest="cmd", required=True)
 
     preflight = sub.add_parser("preflight", help="检查本地连接、run 与版本基线")
@@ -52,7 +75,8 @@ def build_parser():
 
     call = sub.add_parser("call", help="调用 MCP 工具")
     call.add_argument("tool")
-    call.add_argument("args", nargs="?", default="{}", help="JSON 参数对象")
+    call.add_argument("args", nargs="?", default=None, help="JSON 参数对象")
+    call.add_argument("--args-file", help="从 UTF-8 JSON 文件读取参数对象")
 
     wait = sub.add_parser("wait", help="轮询 run 到终态")
     wait.add_argument("run_id", type=run_identifier)
@@ -122,7 +146,7 @@ def task_rows(value):
 
 
 def filter_tasks(value, pattern):
-    rows = task_rows(value)
+    rows = value if isinstance(value, list) else task_rows(value)
     if pattern:
         query = pattern.casefold()
         rows = [row for row in rows if query in json.dumps(row, ensure_ascii=False).casefold()]
@@ -199,15 +223,15 @@ def is_pid_alive(pid):
     return True
 
 
-def connection_file(root):
-    directory = Path(root, "logs", "mcp")
+def connection_file(root, artifact_dir=DEFAULT_ARTIFACT_DIR):
+    directory = Path(root, artifact_dir)
     override = os.environ.get("MCP_CONNECTION")
     return (Path(root) / override).resolve() if override else directory / "connection.json"
 
 
-def read_connection_info(root):
+def read_connection_info(root, artifact_dir=DEFAULT_ARTIFACT_DIR):
     """Offline snapshot only. The live server is selected separately."""
-    path = connection_file(root)
+    path = connection_file(root, artifact_dir=artifact_dir)
     info = {"exists": path.is_file(), "pid": None, "pid_alive": False, "url": "<missing>"}
     if not info["exists"]:
         return info
@@ -225,20 +249,23 @@ def read_connection_info(root):
     }
 
 
-def live_server(root):
+def live_server(root, artifact_dir=DEFAULT_ARTIFACT_DIR):
     """Use ok-script's PID, process start time and listening port checks."""
     with redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
         from ok.core.mcp_server import discover_mcp_servers
 
-        servers = discover_mcp_servers(root)
+        servers = discover_mcp_servers(root, artifact_directory=artifact_dir)
     if len(servers) != 1:
         raise SystemExit("ambiguous_instances" if servers else "no_live_instance")
     server = servers[0]
     if Path(server["project_directory"]).resolve() != Path(root).resolve():
         raise SystemExit("project_mismatch")
     if os.environ.get("MCP_CONNECTION"):
-        override = connection_file(root)
-        record = json.loads(override.read_text(encoding="utf-8"))
+        override = connection_file(root, artifact_dir=artifact_dir)
+        try:
+            record = json.loads(override.read_text(encoding="utf-8"))
+        except (OSError, ValueError) as exc:
+            raise SystemExit("invalid_connection_override") from exc
         if not isinstance(record, dict) or any(
             record.get(key) != server[key] for key in ("url", "pid", "token")
         ):
@@ -258,12 +285,18 @@ class LocalMcpClient:
         if url.hostname != "127.0.0.1" or url.path != "/mcp" or not url.port:
             raise McpError("invalid_local_endpoint")
         self.port = url.port
+        self._url = server["url"]
+        self._pid = server["pid"]
+        self._token = server["token"]
+        self._process_start_time = server.get("process_start_time")
+        conn_file = server.get("connection_file")
+        self._connection_file = Path(conn_file) if conn_file else None
         self.connection = {
             "exists": True,
             "pid": server["pid"],
             "pid_alive": True,
             "url": safe_url(server["url"]),
-            "process_start_time": server.get("process_start_time"),
+            "process_start_time": self._process_start_time,
         }
         self.headers = {
             "Authorization": "Bearer " + server["token"],
@@ -271,6 +304,27 @@ class LocalMcpClient:
             "Accept": "application/json, text/event-stream",
         }
         self.request_id = 0
+
+    def _verify_pinned_connection(self):
+        if self._connection_file is None:
+            return
+        try:
+            record = json.loads(self._connection_file.read_text(encoding="utf-8"))
+        except (OSError, ValueError) as exc:
+            raise McpError("connection_changed") from exc
+        if not isinstance(record, dict):
+            raise McpError("connection_changed")
+        if (
+            record.get("url") != self._url
+            or record.get("pid") != self._pid
+            or record.get("token") != self._token
+        ):
+            raise McpError("connection_changed")
+        if (
+            self._process_start_time is not None
+            and record.get("process_start_time") != self._process_start_time
+        ):
+            raise McpError("connection_changed")
 
     def initialize(self):
         result = self._rpc(
@@ -287,15 +341,21 @@ class LocalMcpClient:
         self.headers["MCP-Protocol-Version"] = version
         self._rpc("notifications/initialized")
 
-    def _rpc(self, method, params=None):
+    def _rpc(self, method, params=None, *, timeout=None):
+        self._verify_pinned_connection()
         message = {"jsonrpc": "2.0", "method": method}
         if params is not None:
             message["params"] = params
         if method != "notifications/initialized":
             self.request_id += 1
             message["id"] = self.request_id
-        timeout = 180 if method == "tools/call" else 20
-        with closing(http.client.HTTPConnection("127.0.0.1", self.port, timeout=timeout)) as conn:
+        default_timeout = 180 if method == "tools/call" else 20
+        effective_timeout = timeout if timeout is not None else default_timeout
+        if effective_timeout <= 0:
+            raise TimeoutError("request_timeout")
+        with closing(
+            http.client.HTTPConnection("127.0.0.1", self.port, timeout=effective_timeout)
+        ) as conn:
             conn.request("POST", "/mcp", json.dumps(message).encode(), self.headers)
             response = conn.getresponse()
             if not 200 <= response.status < 300:
@@ -336,8 +396,8 @@ class LocalMcpClient:
     def tools(self):
         return [tool["name"] for tool in self._rpc("tools/list", {})["tools"]]
 
-    def call(self, name, args):
-        result = self._rpc("tools/call", {"name": name, "arguments": args})
+    def call(self, name, args, *, timeout=None):
+        result = self._rpc("tools/call", {"name": name, "arguments": args}, timeout=timeout)
         if result.get("isError"):
             raise McpError("tool_error")
         structured = result.get("structuredContent")
@@ -363,14 +423,21 @@ class LocalMcpClient:
             print("MCP session cleanup unconfirmed", file=sys.stderr)
 
 
-def load_mcpx(root):
-    client = LocalMcpClient(live_server(root))
+def load_mcpx(root, artifact_dir=DEFAULT_ARTIFACT_DIR):
+    client = LocalMcpClient(live_server(root, artifact_dir=artifact_dir))
     try:
         client.initialize()
     except (OSError, http.client.HTTPException, ValueError, McpError):
         client.close()
         raise
     return client
+
+
+def _call_status_with_timeout(client, run_id, timeout):
+    try:
+        return client.call("get_run_status", {"run_id": run_id}, timeout=timeout)
+    except TypeError:
+        return client.call("get_run_status", {"run_id": run_id})
 
 
 def detect_git_baseline(root):
@@ -409,58 +476,73 @@ def local_record(path):
         data = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, ValueError):
         return {}
-    if not isinstance(data, dict) or data.get("run_id", path.parent.name) != path.parent.name:
+    if not isinstance(data, dict) or data.get("run_id") != path.parent.name:
         return {}
     return data
 
 
-def scan_local_runs(root, started_at=None):
+def scan_local_runs(root, started_at=None, artifact_dir=DEFAULT_ARTIFACT_DIR):
     """Treat unconfirmed records as blocking. Age out only runs predating a verified PID."""
-    directory = Path(root, "logs", "mcp")
+    directory = Path(root, artifact_dir)
     result = {"active_runs": [], "unknown_runs": [], "historical_runs": [], "latest_run": None}
     if not directory.is_dir():
         return result
     latest_time = -1
     for entry in directory.iterdir():
         path = entry / "status.json"
-        if not path.is_file() and not (re.fullmatch("[0-9a-f]{32}", entry.name) and entry.is_dir()):
+        try:
+            has_status = path.is_file()
+            if not has_status and not (re.fullmatch("[0-9a-f]{32}", entry.name) and entry.is_dir()):
+                continue
+            data = local_record(path) if has_status else {}
+            state = extract_status(data)
+            run = {"run_id": entry.name, "status": state or "unknown"}
+            if state not in ACTIVE_STATES | TERMINAL_STATES:
+                result["unknown_runs"].append(run)
+                continue
+            mtime = path.stat().st_mtime_ns
+        except OSError:
+            result["unknown_runs"].append({"run_id": entry.name, "status": "unknown"})
             continue
-        data = local_record(path)
-        state = extract_status(data)
-        run = {"run_id": entry.name, "status": state or "unknown"}
-        if state not in ACTIVE_STATES | TERMINAL_STATES:
-            result["unknown_runs"].append(run)
-            continue
-        mtime = path.stat().st_mtime_ns
         if mtime > latest_time:
             latest_time = mtime
             result["latest_run"] = run
         if state in ACTIVE_STATES:
             created_at = data.get("created_at")
-            if started_at and type(created_at) in (int, float) and 0 < created_at < started_at:
+            if (
+                _is_positive_finite(started_at)
+                and _is_positive_finite(created_at)
+                and created_at < started_at
+            ):
                 result["historical_runs"].append(run)
             else:
                 result["active_runs"].append(run)
     return result
 
 
-def checked_runs(root, client=None, run_id=None):
+def checked_runs(root, client=None, run_id=None, artifact_dir=DEFAULT_ARTIFACT_DIR):
     started_at = client.connection.get("process_start_time") if client else None
-    runs = scan_local_runs(root, started_at)
+    runs = scan_local_runs(root, started_at, artifact_dir=artifact_dir)
     if client:
         ids = {run["run_id"] for run in runs["active_runs"]}
         if run_id:
             ids.add(run_id)
         runs["active_runs"] = []
+        updated = {}
         for rid in sorted(ids):
             response = client.call("get_run_status", {"run_id": rid})
             state = extract_status(response)
             if extract_run_id(response) != rid or state not in ACTIVE_STATES | TERMINAL_STATES:
                 runs["unknown_runs"].append({"run_id": rid, "status": "unknown"})
-            elif state in ACTIVE_STATES:
-                runs["active_runs"].append({"run_id": rid, "status": state})
+            else:
+                updated[rid] = state
+                if state in ACTIVE_STATES:
+                    runs["active_runs"].append({"run_id": rid, "status": state})
+        latest = runs.get("latest_run")
+        if latest and latest["run_id"] in updated:
+            latest["status"] = updated[latest["run_id"]]
     elif run_id:
-        path = Path(root, "logs", "mcp", run_id, "status.json")
+        path = Path(root, artifact_dir, run_id, "status.json")
         if not path.is_file():
             runs["unknown_runs"].append({"run_id": run_id, "status": "unknown"})
     return runs
@@ -474,28 +556,84 @@ def wait_with_stall_detection(
     mcp_module,
     root,
     run_id,
-    timeout=600,
-    stall_timeout=90,
-    poll_interval=5.0,
+    timeout=DEFAULT_TIMEOUT,
+    stall_timeout=DEFAULT_STALL_TIMEOUT,
+    poll_interval=DEFAULT_POLL_INTERVAL,
     sleep_fn=time.sleep,
     monotonic_fn=time.monotonic,
+    artifact_dir=DEFAULT_ARTIFACT_DIR,
 ):
     """Stop polling on a deadline without sending a cancellation request."""
     start = last_progress = monotonic_fn()
+    deadline = start + timeout
     previous = None
-    log_path = Path(root, "logs", "mcp", run_id, "run.log")
+    last_state = "running"
+    last_phase = None
+    log_path = Path(root, artifact_dir, run_id, "run.log")
+    status_file = f"{Path(artifact_dir).as_posix().rstrip('/')}/{run_id}/status.json"
+    first_iteration = True
+
     while True:
-        raw = unwrap_payload(mcp_module.call("get_run_status", {"run_id": run_id}))
+        now = monotonic_fn()
+        remaining = deadline - now
+        if not first_iteration and remaining <= 0:
+            return {
+                "run_id": run_id,
+                "status": last_state,
+                "phase": last_phase,
+                "stalled": False,
+                "timed_out": True,
+                "elapsed_sec": round(now - start, 1),
+                "status_file": status_file,
+            }
+        first_iteration = False
+        req_timeout = max(0.001, remaining)
+        if stall_timeout:
+            stall_rem = stall_timeout - (now - last_progress)
+            if stall_rem <= 0:
+                return {
+                    "run_id": run_id,
+                    "status": last_state,
+                    "phase": last_phase,
+                    "stalled": True,
+                    "timed_out": False,
+                    "stall_sec": round(now - last_progress, 1),
+                    "elapsed_sec": round(now - start, 1),
+                    "status_file": status_file,
+                }
+            req_timeout = min(req_timeout, stall_rem)
+
+        try:
+            raw = unwrap_payload(_call_status_with_timeout(mcp_module, run_id, req_timeout))
+        except TimeoutError:
+            after = monotonic_fn()
+            stalled_for = after - last_progress
+            is_stalled = bool(stall_timeout and stalled_for >= stall_timeout and deadline > after)
+            res = {
+                "run_id": run_id,
+                "status": last_state,
+                "phase": last_phase,
+                "stalled": is_stalled,
+                "timed_out": not is_stalled,
+                "elapsed_sec": round(after - start, 1),
+                "status_file": status_file,
+            }
+            if is_stalled:
+                res["stall_sec"] = round(stalled_for, 1)
+            return res
+
         state = extract_status(raw)
         if state not in ACTIVE_STATES | TERMINAL_STATES or extract_run_id(raw) != run_id:
             raise ValueError("unconfirmed run status")
+        last_state = state
+        last_phase = raw.get("phase")
         now = monotonic_fn()
         try:
             stat = log_path.stat()
             signature = (stat.st_size, stat.st_mtime_ns)
         except FileNotFoundError:
             signature = None
-        progress = (state, raw.get("phase"), signature)
+        progress = (state, last_phase, signature)
         if progress != previous:
             last_progress = now
             previous = progress
@@ -503,15 +641,15 @@ def wait_with_stall_detection(
         result = {
             "run_id": run_id,
             "status": state,
-            "phase": raw.get("phase"),
+            "phase": last_phase,
             "stalled": False,
             "timed_out": False,
             "elapsed_sec": round(now - start, 1),
-            "status_file": f"logs/mcp/{run_id}/status.json",
+            "status_file": status_file,
         }
         if state in TERMINAL_STATES:
             return result
-        remaining = timeout - (now - start)
+        remaining = deadline - now
         if remaining <= 0:
             return {**result, "timed_out": True}
         if stall_timeout:
@@ -524,7 +662,13 @@ def wait_with_stall_detection(
 
 def wait_for_result(client, root, run_id, args):
     result = wait_with_stall_detection(
-        client, root, run_id, args.timeout, args.stall_timeout, args.poll_interval
+        client,
+        root,
+        run_id,
+        args.timeout,
+        args.stall_timeout,
+        args.poll_interval,
+        artifact_dir=getattr(args, "artifact_dir", DEFAULT_ARTIFACT_DIR),
     )
     show(result)
     if result["stalled"] or result["timed_out"]:
@@ -532,20 +676,22 @@ def wait_for_result(client, root, run_id, args):
     return 0 if result["status"] == "succeeded" else 4
 
 
-def build_retro_markdown(root, topic, run_id=None):
+def build_retro_markdown(root, topic, run_id=None, artifact_dir=DEFAULT_ARTIFACT_DIR):
     """Only copy structured metadata, never log contents, probe results or diffs."""
-    conn = read_connection_info(root)
+    clean_topic = slugify_topic(topic)
+    conn = read_connection_info(root, artifact_dir=artifact_dir)
     git = detect_git_baseline(root)
     version = detect_ok_script_version(root)
     state = None
     if run_id:
-        path = Path(root, "logs", "mcp", run_id, "status.json")
+        path = Path(root, artifact_dir, run_id, "status.json")
         state = extract_status(local_record(path))
     if state not in ACTIVE_STATES | TERMINAL_STATES:
         state = "unknown"
     today = datetime.now().astimezone().date()
+    log_rel = f"{Path(artifact_dir).as_posix().rstrip('/')}/{run_id}/run.log" if run_id else None
     lines = [
-        f"# 会话复盘 {topic} ({today})",
+        f"# 会话复盘 {clean_topic} ({today})",
         "",
         "## 生成记录时的本地基线",
         f"- Git HEAD {git['head'] or 'unknown'} (dirty={git['dirty']})",
@@ -559,8 +705,8 @@ def build_retro_markdown(root, topic, run_id=None):
         f"- run_id {run_id or '[待补充]'}",
         f"- 本地记录状态 {state}",
     ]
-    if run_id:
-        lines.append(f"- 本地日志 logs/mcp/{run_id}/run.log")
+    if log_rel:
+        lines.append(f"- 本地日志 {log_rel}")
     lines.extend(
         [
             "",
@@ -577,16 +723,17 @@ def build_retro_markdown(root, topic, run_id=None):
 
 def slugify_topic(topic):
     cleaned = re.sub(r"[^a-zA-Z0-9_\-\u4e00-\u9fff]+", "_", topic.strip()).strip("_")
-    return cleaned or "session"
+    return (cleaned[:64].strip("_")) or "session"
 
 
 def write_retro(root, args):
-    directory = Path(root, "logs", "mcp", "observations")
+    artifact_dir = getattr(args, "artifact_dir", DEFAULT_ARTIFACT_DIR)
+    directory = Path(root, artifact_dir, "observations")
     directory.mkdir(parents=True, exist_ok=True)
     date = datetime.now().astimezone().strftime("%Y%m%d")
     topic = slugify_topic(args.topic)
     target = directory / f"retro_{date}_{topic}.md"
-    content = build_retro_markdown(root, topic, args.run_id)
+    content = build_retro_markdown(root, topic, args.run_id, artifact_dir=artifact_dir)
     try:
         with target.open("w" if args.overwrite else "x", encoding="utf-8") as output:
             output.write(content)
@@ -597,23 +744,29 @@ def write_retro(root, args):
 
 
 def inspect_runs(root, args):
+    artifact_dir = getattr(args, "artifact_dir", DEFAULT_ARTIFACT_DIR)
     online = args.check_mcp
     report = {"scope": "online" if online else "local"}
     if args.cmd == "preflight":
         report.update(
-            connection=read_connection_info(root),
+            connection=read_connection_info(root, artifact_dir=artifact_dir),
             git=detect_git_baseline(root),
             ok_script=detect_ok_script_version(root),
         )
     client = None
     try:
         if online:
-            client = load_mcpx(root)
+            client = load_mcpx(root, artifact_dir=artifact_dir)
             tools = client.tools()
             if "get_run_status" not in tools:
                 raise SystemExit("missing get_run_status")
             report.update(mcp_reachable=True, connection=client.connection, tool_count=len(tools))
-        runs = checked_runs(root, client, getattr(args, "run_id", None))
+        runs = checked_runs(
+            root,
+            client,
+            getattr(args, "run_id", None),
+            artifact_dir=artifact_dir,
+        )
     except (
         SystemExit,
         ImportError,
@@ -628,11 +781,25 @@ def inspect_runs(root, args):
         )
         if online:
             report.setdefault("mcp_reachable", False)
-        runs = scan_local_runs(root)
+        try:
+            runs = scan_local_runs(root, artifact_dir=artifact_dir)
+        except OSError as scan_exc:
+            report["scan_error"] = type(scan_exc).__name__
+            runs = {
+                "active_runs": [],
+                "unknown_runs": [],
+                "historical_runs": [],
+                "latest_run": None,
+            }
     finally:
         if client is not None:
             client.close()
-    confirmed = idle(runs) and "mcp_error" not in report and Path(root, "logs", "mcp").is_dir()
+    confirmed = (
+        idle(runs)
+        and "mcp_error" not in report
+        and "scan_error" not in report
+        and Path(root, artifact_dir).is_dir()
+    )
     if args.cmd == "assert-idle":
         show({**report, **runs, "idle": confirmed})
         return 0 if confirmed else 2
@@ -642,21 +809,46 @@ def inspect_runs(root, args):
     return 2 if online and not ready else 0
 
 
-def tool_request(args, root):
+def _fail_arg(parser, message):
+    if parser is not None:
+        parser.error(message)
+    raise SystemExit(2)
+
+
+def tool_request(args, root, parser=None):
     if args.cmd == "run-task":
-        return "run_task", {"file_path": str((root / args.file_path).resolve())}
+        target = (root / args.file_path).resolve()
+        if not target.is_file() or target.suffix.lower() != ".py":
+            _fail_arg(parser, f"run-task requires an existing .py file: {args.file_path}")
+        return "run_task", {"file_path": str(target)}
     if args.cmd == "run-code":
-        return "run_code", {"source": (root / args.file_path).read_text(encoding="utf-8-sig")}
+        target = (root / args.file_path).resolve()
+        if not target.is_file():
+            _fail_arg(parser, f"run-code file not found: {args.file_path}")
+        return "run_code", {"source": target.read_text(encoding="utf-8-sig")}
     if args.cmd == "tasks":
         return "list_tasks", {}
     if args.cmd == "shot":
         return "screenshot", {}
+
+    args_file = getattr(args, "args_file", None)
+    raw_args = getattr(args, "args", None)
+    if args_file and raw_args is not None:
+        _fail_arg(parser, "cannot pass both positional args and --args-file")
+    if args_file:
+        source_path = (root / args_file).resolve()
+        if not source_path.is_file():
+            _fail_arg(parser, f"args-file not found: {args_file}")
+        raw_text = source_path.read_text(encoding="utf-8-sig")
+    else:
+        raw_text = "{}" if raw_args is None else raw_args
+
     try:
-        payload = json.loads(args.args)
+        payload = json.loads(raw_text)
     except json.JSONDecodeError:
-        raise SystemExit("invalid JSON args") from None
+        _fail_arg(parser, "invalid JSON args")
     if not isinstance(payload, dict):
-        raise SystemExit("MCP call args must be a JSON object")
+        _fail_arg(parser, "MCP call args must be a JSON object")
     return args.tool, payload
 
 
@@ -671,8 +863,9 @@ def main(argv=None):
     ):
         parser.error("timeout and interval must be positive, stall-timeout must be nonnegative")
     root = Path(args.project).resolve(strict=True)
+    artifact_dir = getattr(args, "artifact_dir", DEFAULT_ARTIFACT_DIR)
     if args.cmd == "status":
-        conn = read_connection_info(root)
+        conn = read_connection_info(root, artifact_dir=artifact_dir)
         show(conn)
         return 0 if conn["exists"] and "error" not in conn else 1
     if args.cmd in ("preflight", "assert-idle"):
@@ -680,20 +873,25 @@ def main(argv=None):
     if args.cmd == "retro-init":
         return write_retro(root, args)
 
-    with closing(load_mcpx(root)) as client:
-        return run_online(client, root, args)
+    preparsed = None
+    if args.cmd not in ("tools", "wait"):
+        preparsed = tool_request(args, root, parser)
+
+    with closing(load_mcpx(root, artifact_dir=artifact_dir)) as client:
+        return run_online(client, root, args, preparsed=preparsed)
 
 
-def run_online(client, root, args):
+def run_online(client, root, args, preparsed=None):
+    artifact_dir = getattr(args, "artifact_dir", DEFAULT_ARTIFACT_DIR)
     if args.cmd == "tools":
         show(client.tools())
         return 0
     if args.cmd == "wait":
         return wait_for_result(client, root, args.run_id, args)
 
-    tool, payload = tool_request(args, root)
+    tool, payload = preparsed if preparsed is not None else tool_request(args, root)
     if tool in SUBMISSIONS:
-        runs = checked_runs(root, client)
+        runs = checked_runs(root, client, artifact_dir=artifact_dir)
         if not idle(runs):
             show({"blocked": True, "reason": "busy_or_unconfirmed", **runs})
             return 2
@@ -711,11 +909,18 @@ def run_online(client, root, args):
         run_id = extract_run_id(record)
         if not run_id or not re.fullmatch(r"[a-zA-Z0-9_-]+", run_id):
             raise SystemExit("unconfirmed run_id, inspect local records before retrying")
+        if tool in {"get_run_status", "stop_task"}:
+            expected_id = payload.get("run_id")
+            if expected_id and run_id != expected_id:
+                raise SystemExit("mismatched run_id in response")
+            if extract_status(record) not in ACTIVE_STATES | TERMINAL_STATES:
+                raise SystemExit("invalid run status in response")
+        status_file = f"{Path(artifact_dir).as_posix().rstrip('/')}/{run_id}/status.json"
         keys = ("run_id", "operation", "state", "status", "phase", "source_sha256")
         show(
             {
                 **{key: record[key] for key in keys if key in record},
-                "status_file": f"logs/mcp/{run_id}/status.json",
+                "status_file": status_file,
             }
         )
         if getattr(args, "wait", False):
@@ -727,6 +932,7 @@ def run_online(client, root, args):
 
 if __name__ == "__main__":
     sys.stdout.reconfigure(encoding="utf-8")
+    sys.stderr.reconfigure(encoding="utf-8")
     try:
         raise SystemExit(main())
     except McpError as error:
