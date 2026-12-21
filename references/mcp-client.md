@@ -32,7 +32,15 @@ $cli = Join-Path $HOME '.codex\skills\ok-use-ok-mcp-orchestration\scripts\mcp_cl
 | `http_401`、`http_403`、`http_404` | 检查服务是否重启、连接记录或会话是否过期。重新预检，不打印令牌 |
 | `rpc_error`、`tool_error`、断线或响应 ID 异常 | 核对工具参数、本地 run 记录和实际画面。CLI 不自动重发提交。查不到结果时保留现场，避免重复扣费 |
 
+### WGC 捕获与提权
+
+目标以管理员权限（高完整性）运行时，非提权 MCP 的 WGC 捕获可能报 `Selected capture method is not supported`。核实权限差异并获得提权授权后，通过管理员终端或 ok-use 的 `launch(elevated=True)` 启动同项目 MCP。重新运行 `preflight --check-mcp` 核实实例，再用 `shot` 和 ok-use 实时截图核对目标画面。
+
+提权 MCP 冷启动后，首次 `run-task` 若仍报上述错误，仅当该 run 已失败且 `phase == "preparing"`，并且 `assert-idle --check-mcp --run-id <ID>` 通过、`active_runs` 为空时，才可重试一次。若已进入 `phase == "running"` 或阶段不明，严禁重投。
+
 ## 选对执行入口
+
+命令行无头 MCP（`python -m ok mcp ...`）可能未启动 GUI 管理的后台服务，如声音触发监听。独占任务的 `ignore_pause=True` 允许任务继续执行，但 `executor.paused` 仍可能为 `True`，依赖该标志的辅助逻辑可能跳过动作。
 
 原生工具可先用 `list_skills` 和 `get_skill` 读取已安装版本的相关说明。按 `list_tasks` 的真实 `task_id` 选择注册任务。`tasks --grep` 对任务记录的全部字段做不区分大小写的子串筛选。
 
@@ -41,6 +49,8 @@ $cli = Join-Path $HOME '.codex\skills\ok-use-ok-mcp-orchestration\scripts\mcp_cl
 | 单次观察或探针 | `run-code` 读取 UTF-8 文件。`self` 是新的 BaseTask，可用 `get_task(task_id)` 获取注册实例。跳过起始状态验证，片段仍可发输入。末尾表达式结果见本地 `status.json` |
 | 更新已注册任务 | `call reload_tasks` 后等待对应 ID 成功。省略 `task_ids` 会重载全部，空列表不选任何任务。同模块和插件可能一同更新。失败时旧实现仍在 |
 | 运行完整流程 | `run-task` 文件需在模块内定义非 `TriggerTask` 的 `class Task(BaseTask)`，同步实现 `reset_to_start`、`verify_start_state`、`run`。普通注册任务可通过 GUI 或符合契约的薄入口调用，避免复制业务逻辑 |
+
+在 `run_code` 中嵌套调用注册任务时，`TaskExecutor.sleep()` 只轮询宿主 `CodeTask.sleep_check()`。注册任务自身的周期检查或中断（如声音闪避）可能因此超时。依赖这些检查时，使用 GUI 或由合规入口的宿主显式转发 `sleep_check()` 给注册任务。
 
 下面是独立示例，按需选用。将示例 ID 和文件替换为已核对的目标。每个提交都要单独等到终态再做下一步。
 
