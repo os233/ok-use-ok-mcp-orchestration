@@ -76,6 +76,8 @@ def build_parser():
     guide.add_argument("--wait-ready", type=int, choices=range(121), default=0, metavar="SECONDS")
     guide.set_defaults(check_mcp=True)
 
+    audit = sub.add_parser("audit", help="离线复盘多次执行, 不连接服务或重投")
+    audit.add_argument("ids", nargs="+", type=run_identifier)
     recover = sub.add_parser("recover", help="只读本地记录, 不连接服务或重投")
     lookup = recover.add_mutually_exclusive_group(required=True)
     lookup.add_argument("--run-id", type=run_identifier)
@@ -729,6 +731,14 @@ def build_retro_markdown(root, topic, run_id=None, artifact_dir=DEFAULT_ARTIFACT
     ]
     if log_rel:
         lines.append(f"- 本地日志 {log_rel}")
+        audit = audit_record(Path(root, artifact_dir, run_id))
+        lines.extend([
+            f"- 记录阶段 {audit.get('phase', 'unknown')}",
+            f"- 运行总秒数 {audit.get('wall_sec', 'unknown')}",
+            f"- 全日志告警计数 {audit.get('counts')}",
+            f"- 下一步 {audit['next']}",
+            "- 回执与运行归属、执行器空闲、临时服务关闭及设置还原需分别核验",
+        ])
     lines.extend(
         [
             "",
@@ -900,12 +910,58 @@ def log_alerts(path):
             tail = stream.read(65536)
     except OSError:
         return None
+    return classify_alerts(tail)
+
+
+def classify_alerts(tail):
     alerts = []
     if re.search(rb"PostMessage failed[^\r\n]*\(5,", tail):
         alerts.append("input_access_denied")
     if b"Selected capture method is not supported" in tail:
         alerts.append("capture_unsupported")
     return alerts
+
+
+def audit_record(directory):
+    """Classify local evidence only. Never infer online idleness or cleanup."""
+    data = local_record(directory / "status.json")
+    state = extract_status(data)
+    row = {"run_id": directory.name, "state": "unknown", "next": "inspect_records"}
+    if state not in ACTIVE_STATES | TERMINAL_STATES:
+        return row
+    phase = data.get("phase")
+    if phase not in ("preparing", "running", "finished", "queued", "stopping"):
+        phase = "unknown"
+    counts = {}
+    try:
+        with (directory / "run.log").open("rb") as stream:
+            for line in stream:
+                for alert in classify_alerts(line):
+                    counts[alert] = counts.get(alert, 0) + 1
+                for level in ("WARNING", "ERROR"):
+                    if f" {level} ".encode() in line:
+                        counts[level] = counts.get(level, 0) + 1
+    except OSError:
+        counts = None
+    if state in ACTIVE_STATES:
+        action = "verify_online"
+    elif counts is None:
+        action = "inspect_records"
+    elif "input_access_denied" in counts:
+        action = "verify_input_permissions"
+    elif state == "failed" and phase == "preparing" and "capture_unsupported" in counts:
+        action = "verify_preparing_and_idle"
+    elif state != "succeeded":
+        action = "inspect_failure"
+    elif counts:
+        action = "inspect_alerts"
+    else:
+        action = "verify_business_result"
+    row.update(state=state, phase=phase, counts=counts, next=action)
+    start, end = data.get("created_at"), data.get("finished_at")
+    if _is_positive_finite(start) and _is_positive_finite(end) and end >= start:
+        row["wall_sec"] = round(end - start, 3)
+    return row
 
 
 def recovery_record(directory):
@@ -1127,6 +1183,16 @@ def main(argv=None):
         parser.error("timeout and interval must be positive, stall-timeout must be nonnegative")
     root = Path(args.project).resolve(strict=True)
     artifact_dir = getattr(args, "artifact_dir", DEFAULT_ARTIFACT_DIR)
+    if args.cmd == "audit":
+        if len(set(args.ids)) != len(args.ids):
+            parser.error("duplicate run ID")
+        rows = [audit_record(root / artifact_dir / rid) for rid in args.ids]
+        inspect = [row["run_id"] for row in rows if row["next"] != "verify_business_result"]
+        show({
+            "scope": "local", "submitted": False, "runs": rows, "inspect_ids": inspect,
+            "pending": ["verify_business_result", "verify_online_idle", "verify_restoration"],
+        })
+        return 2 if inspect else 0
     if args.cmd == "recover":
         result, code = recover_local(root / artifact_dir, args)
         show(result)

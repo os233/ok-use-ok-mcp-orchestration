@@ -1,5 +1,7 @@
 # ok-use-ok-mcp-orchestration
 
+离线执行复盘见 [audit 与 retro-init](references/retro.md)，支持多回执失败分流与清理核验。
+
 在 ok-nte 等 ok-script 项目中，让 ok-use 观察窗口、ok-script MCP 独占执行任务，再用实际画面核对结果。适合排查任务卡住、重载后行为未变、领奖未生效和跨语言 OCR 问题。
 
 ## 安装与依赖自检

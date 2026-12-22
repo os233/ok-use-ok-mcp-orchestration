@@ -411,6 +411,43 @@ class TestMcpCli(unittest.TestCase):
             self.assertNotIn("line2 stuck here", json.dumps(res))
             self.assertEqual(clock[0], 30)
 
+    def test_audit_does_not_turn_runtime_or_permission_failures_into_retries(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            d = Path(tmp) / "logs/mcp/run_one"
+            d.mkdir(parents=True)
+            (d / "run.log").write_text("PostMessage failed (5, secret)\n")
+            for state, expected in (("running", "verify_online"),
+                                    ("succeeded", "verify_input_permissions")):
+                record = {"run_id": d.name, "state": state, "created_at": 3, "finished_at": 7}
+                (d / "status.json").write_text(json.dumps(record))
+                row = mcp_cli.audit_record(d)
+                self.assertEqual(row["next"], expected)
+                self.assertEqual(row["counts"]["input_access_denied"], 1)
+            (d / "status.json").write_text('{"run_id":"other","state":"succeeded"}')
+            self.assertEqual(mcp_cli.audit_record(d)["next"], "inspect_records")
+            self.assertEqual(self._run_cli(["--project", tmp, "audit", d.name])[0], 2)
+
+    def test_audit_scans_early_errors_without_exposing_log_or_claiming_idle(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            d = Path(tmp) / "logs/mcp/demo"
+            d.mkdir(parents=True)
+            status = {"run_id": "demo", "state": "failed", "phase": "preparing"}
+            (d / "status.json").write_text(json.dumps(status))
+            (d / "run.log").write_text(
+                "Selected capture method is not supported SECRET\n" + "x" * 70000
+            )
+            with patch.object(mcp_cli, "load_mcpx", side_effect=AssertionError):
+                rc, out = self._run_cli(["--project", tmp, "audit", "demo"])
+            self.assertEqual(rc, 2)
+            self.assertNotIn("SECRET", out)
+            data = json.loads(out)
+            self.assertFalse(data["submitted"])
+            self.assertNotIn("idle", data)
+            self.assertEqual(data["runs"][0]["next"], "verify_preparing_and_idle")
+            status["phase"] = "running"
+            (d / "status.json").write_text(json.dumps(status))
+            self.assertEqual(mcp_cli.audit_record(d)["next"], "inspect_failure")
+
     def test_retro_init_generates_sanitized_markdown(self):
         with tempfile.TemporaryDirectory() as tmp:
             tmp_path = Path(tmp)
