@@ -878,6 +878,22 @@ def start_service(root, args):
         return launch_once(root, args, directory / ".startup.pid")
 
 
+def log_alerts(path):
+    """Return diagnostic labels from the last 64 KiB, or None if unavailable."""
+    try:
+        with path.open("rb") as stream:
+            stream.seek(max(0, stream.seek(0, os.SEEK_END) - 65536))
+            tail = stream.read(65536)
+    except OSError:
+        return None
+    alerts = []
+    if re.search(rb"PostMessage failed[^\r\n]*\(5,", tail):
+        alerts.append("input_access_denied")
+    if b"Selected capture method is not supported" in tail:
+        alerts.append("capture_unsupported")
+    return alerts
+
+
 def guide_runs(root, args):
     deadline = time.monotonic() + args.wait_ready
     while True:
@@ -952,7 +968,10 @@ def inspect_runs(root, args):
         and Path(root, artifact_dir).is_dir()
     )
     if args.cmd == "guide":
-        return guidance(report, runs, args.run_id, confirmed)
+        result = guidance(report, runs, args.run_id, confirmed)
+        if args.run_id:
+            result["log_alerts"] = log_alerts(Path(root, artifact_dir, args.run_id, "run.log"))
+        return result
     if args.cmd == "assert-idle":
         show({**report, **runs, "idle": confirmed})
         return 0 if confirmed else 2

@@ -124,6 +124,29 @@ class TestMcpCli(unittest.TestCase):
             launch.assert_called_once()
             child.terminate.assert_not_called()
 
+    def test_guide_flags_only_requested_log_without_releasing_input(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            run = Path(tmp) / "logs/mcp/abc"
+            run.mkdir(parents=True)
+            log = run / "run.log"
+            log.write_text("private PostMessage failed for message 0x100: (5, denied)\n")
+            client = Mock(connection={"pid": 7})
+            client.tools.return_value = ["get_run_status"]
+            client.call.return_value = {"run_id": "abc", "state": "running"}
+            with patch.object(mcp_cli, "load_mcpx", return_value=client):
+                rc, out = self._run_cli(["--project", tmp, "guide", "--run-id", "abc"])
+            self.assertEqual(rc, 3)
+            self.assertFalse(json.loads(out)["idle"])
+            self.assertEqual(json.loads(out)["log_alerts"], ["input_access_denied"])
+            self.assertNotIn("private", out)
+            client.call.assert_called_once_with("get_run_status", {"run_id": "abc"})
+            log.write_bytes(b"PostMessage failed (5," + b"x" * 65536
+                            + b"Selected capture method is not supported")
+            self.assertEqual(mcp_cli.log_alerts(log), ["capture_unsupported"])
+            self.assertEqual(mcp_cli.log_alerts(run / "missing"), None)
+            with patch.object(Path, "open", side_effect=PermissionError):
+                self.assertIsNone(mcp_cli.log_alerts(log))
+
     def test_guide_no_submission(self):
         with tempfile.TemporaryDirectory() as tmp:
             (Path(tmp) / "logs/mcp").mkdir(parents=True)

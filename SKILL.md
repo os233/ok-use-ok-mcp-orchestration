@@ -28,6 +28,10 @@ description: 在 ok-nte 等 ok-script 项目中协调 ok-use 窗口观察与 MCP
 - **运行或修复任务**。先看 [连接与命令](references/mcp-client.md)。优先使用当前会话提供的项目 MCP 工具。没有原生工具时，用目标项目虚拟环境执行**当前加载的 skill 目录**下的 `scripts/mcp_cli.py`。将 `--project` 指向目标仓库根目录。CLI 内置本机连接，项目无需附带 MCP 客户端脚本。
 - **标定、异常恢复或验收**。按 [窗口交接与故障处理](references/handoff.md) 判断输入权限、坐标来源及结果。多语言任务另看 [客户端 OCR](references/multilingual-ocr.md)。
 
+## 窗口能截图但任务没有反应
+
+先比对目标窗口和实际发输入的 MCP 进程权限。ok-use 的 `controllable` 只描述 ok-use 自己。Windows 沙箱外运行也不保证管理员权限。已知任务用 `guide --run-id ID` 查 `log_alerts` 与在线状态，按[输入故障处理](references/handoff.md#输入故障处理)决定是否停止本轮任务。告警本身不授权提权、重投或接管输入。
+
 ## 执行流程
 
 > 仅只读观察时，完成步骤 1 确认现场与报告结果后即可结束；以下在线预检、任务提交、探针与恢复步骤仅适用于已获授权的执行场景。
