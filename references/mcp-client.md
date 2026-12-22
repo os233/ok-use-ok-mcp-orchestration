@@ -55,7 +55,7 @@ $cli = Join-Path $HOME '.codex\skills\ok-use-ok-mcp-orchestration\scripts\mcp_cl
 
 目标以管理员权限（高完整性）运行时，非提权 MCP 的 WGC 捕获可能报 `Selected capture method is not supported`。核实权限差异并获得提权授权后，通过管理员终端或 ok-use 的 `launch(elevated=True)` 启动同项目 MCP。重新运行 `preflight --check-mcp` 核实实例，再用 `shot` 和 ok-use 实时截图核对目标画面。
 
-冷启动时设备线程可能尚未设置 capture_method，服务已在线也会报上述错误。启动后用 `warmup` 确认截图，最多请求三次，间隔 0.5 秒。仅接受非缓存、尺寸有效且已落盘的新帧。失败先查 guide、窗口和权限。只重试截图，不自动重投任务。
+冷启动时设备线程可能尚未设置 capture_method，服务已在线也会报上述错误。启动后需在空闲核对通过后再用 `warmup` 确认截图：最多请求三次，间隔 0.5 秒，仅接受非缓存、尺寸有效且已落盘的新帧；未空闲或三次均失败时返回非零且 `submitted=false`。失败先查 guide、窗口和权限。只重试截图，不自动重投任务。
 
 ## 选对执行入口
 
@@ -116,7 +116,7 @@ $run = '替换为真实ID'
 | offline / unavailable / unconfirmed | 核查服务、权限、实例与记录，保持只读 | 2 |
 | terminal | 成功核对实际画面，失败或取消查对应日志 | 成功 0，失败或取消 4 |
 
-`idle=true` 仅说明本次执行器检查空闲。失败的任务也能释放执行器。已知 ID 返回终态时不要重新提交。单条提交不加 `--wait`，立即保存 ID，再单独等待。旧版带等待的提交可能打印两份 JSON。报告按“已完成的业务结果、运行 ID 与证据、恢复状态、剩余未知”组织。
+`idle=true` 仅说明本次执行器检查空闲。失败的任务也能释放执行器。已知 ID 返回终态时不要重新提交。单条提交不加 `--wait`，立即保存 ID，再单独等待。带 `--wait` 的提交会依次输出提交摘要和等待结果两份 JSON。报告按“已完成的业务结果、运行 ID 与证据、恢复状态、剩余未知”组织。
 
 ## 中断后恢复
 
