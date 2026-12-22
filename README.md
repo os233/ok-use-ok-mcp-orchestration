@@ -2,6 +2,21 @@
 
 在 ok-nte 等 ok-script 项目中，让 ok-use 观察窗口、ok-script MCP 独占执行任务，再用实际画面核对结果。适合排查任务卡住、重载后行为未变、领奖未生效和跨语言 OCR 问题。
 
+## 显式启动开发服务
+
+在受信任的宿主项目根目录运行。下面使用用户目录安装的技能，项目内有旧副本时请核对实际路径和 `--help`。
+
+```powershell
+$cli = "$HOME/.codex/skills/ok-use-ok-mcp-orchestration/scripts/mcp_cli.py"
+.\.venv\Scripts\python.exe $cli --project . guide
+# 仅在确认离线且获准启动时执行下一行
+.\.venv\Scripts\python.exe $cli --project . start --wait-ready 60
+.\.venv\Scripts\python.exe $cli --project . preflight --check-mcp
+.\.venv\Scripts\python.exe $cli --project . assert-idle --check-mcp
+```
+
+`guide` 始终只读。只有 `start` 负责拉起服务，不发送任务，不自动提权。返回 `started=true` 才表示核实了新服务的归属。重复调用发现已有服务会返回已有状态和 `started=false`，不改其环境。测轴请优先使用测轴技能的 `workflow.py start` 传入站点和队伍。详见[启动诊断与交接](references/mcp-client.md)。
+
 ## 使用
 
 将整个目录放入宿主发现的 skills 目录，例如项目内的 `.agents/skills/ok-use-ok-mcp-orchestration`，或用户目录下的 `.codex/skills/`、`.codebuddy/skills/`、`.claude/skills/`。保留文件夹名称。若已有项目副本，确认当前宿主加载了哪一份。

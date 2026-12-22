@@ -72,6 +72,12 @@ def build_parser():
     guide.add_argument("--wait-ready", type=int, choices=range(121), default=0, metavar="SECONDS")
     guide.set_defaults(check_mcp=True)
 
+    start = sub.add_parser("start", help="显式启动可信项目的 MCP, 不提交任务")
+    start.add_argument("--config", default="src.config:config")
+    start.add_argument(
+        "--wait-ready", type=int, choices=range(1, 121), default=45, metavar="SECONDS"
+    )
+
     sub.add_parser("tools", help="列出 MCP 工具")
     sub.add_parser("status", help="只读显示连接文件摘要")
     tasks = sub.add_parser("tasks", help="列出已注册任务")
@@ -768,6 +774,7 @@ def guidance(report, runs, run_id, confirmed):
         state, action = "idle", "verify_window"
     return {
         "state": state, "next": action, "run_id": run_id, "status": status,
+        **({"error": report["mcp_error"]} if "mcp_error" in report else {}),
         "pid": report.get("connection", {}).get("pid"),
         "idle": state in ("terminal", "idle"),
         "active_ids": [row["run_id"] for row in active],
@@ -775,6 +782,100 @@ def guidance(report, runs, run_id, confirmed):
         "historical_count": len(runs["historical_runs"]),
         "submitted": False,
     }
+
+
+def startup_failure(reason, **details):
+    return {
+        "state": "unavailable", "error": reason, "next": "check_service",
+        "submitted": False, "idle": False, "started": False, **details,
+    }
+
+
+def service_probe(root, args):
+    return inspect_runs(root, argparse.Namespace(
+        cmd="guide", check_mcp=True, run_id=None, artifact_dir=args.artifact_dir,
+    ))
+
+
+def belongs_to_launcher(pid, launcher):
+    if pid == launcher:
+        return True
+    # Windows venv launchers may start a child using the base interpreter.
+    import psutil
+
+    try:
+        return psutil.Process(pid).ppid() == launcher
+    except psutil.Error:
+        return False
+
+
+def launch_once(root, args, pending):
+    probe = service_probe(root, args)
+    if probe["state"] != "offline":
+        return {**probe, "started": False}
+    if os.environ.get("MCP_CONNECTION"):
+        return startup_failure("connection_override_offline")
+    if pending.exists():
+        saved = pending.read_text(encoding="ascii").strip()
+        if not saved.isdecimal() or not 0 < int(saved) <= 0x7FFFFFFF:
+            return startup_failure("invalid_pending_pid")
+        if is_pid_alive(int(saved)):
+            return startup_failure("startup_pending", launcher_pid=int(saved))
+    if read_connection_info(root)["pid_alive"]:
+        return startup_failure("unconfirmed_connection")
+    command = [sys.executable, "-m", "ok", "mcp", "--config", args.config, "--port", "0"]
+    try:
+        child = subprocess.Popen(
+            command, cwd=root, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL, start_new_session=os.name != "nt",
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
+    except OSError as exc:
+        return startup_failure("launch_failed", cause=type(exc).__name__)
+    pending.write_text(str(child.pid), encoding="ascii")
+    deadline = time.monotonic() + args.wait_ready
+    while True:
+        code = child.poll()
+        if code is not None:
+            pending.unlink()
+            return startup_failure("process_exited", launcher_pid=child.pid, exit_code=code)
+        probe = service_probe(root, args)
+        if probe["state"] != "offline":
+            pid = probe.get("pid")
+            if not pid:
+                return {**probe, "started": False, "launcher_pid": child.pid}
+            if child.poll() is not None or not belongs_to_launcher(pid, child.pid):
+                return startup_failure("instance_changed", pid=pid, launcher_pid=child.pid)
+            pending.unlink()
+            return {**probe, "started": True, "launcher_pid": child.pid}
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return startup_failure("startup_timeout", launcher_pid=child.pid, next="guide")
+        time.sleep(min(1, remaining))
+
+
+def start_service(root, args):
+    if args.artifact_dir != DEFAULT_ARTIFACT_DIR:
+        return startup_failure("unsupported_artifact_dir")
+    if not re.fullmatch(r"[A-Za-z_]\w*(?:\.\w+)*:[A-Za-z_]\w*", args.config):
+        return startup_failure("invalid_config")
+    directory = root / DEFAULT_ARTIFACT_DIR
+    directory.mkdir(parents=True, exist_ok=True)
+    # The OS releases the lock even when the starting CLI is interrupted.
+    with (directory / ".startup.lock").open("a+b") as lock:
+        lock.seek(0)
+        try:
+            if os.name == "nt":
+                import msvcrt
+
+                msvcrt.locking(lock.fileno(), msvcrt.LK_NBLCK, 1)
+            else:
+                import fcntl
+
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError as exc:
+            return startup_failure("startup_lock_unavailable", cause=type(exc).__name__)
+        return launch_once(root, args, directory / ".startup.pid")
 
 
 def guide_runs(root, args):
@@ -916,6 +1017,10 @@ def main(argv=None):
         parser.error("timeout and interval must be positive, stall-timeout must be nonnegative")
     root = Path(args.project).resolve(strict=True)
     artifact_dir = getattr(args, "artifact_dir", DEFAULT_ARTIFACT_DIR)
+    if args.cmd == "start":
+        result = start_service(root, args)
+        show(result)
+        return 0 if result["idle"] else (3 if result["state"] == "busy" else 2)
     if args.cmd == "status":
         conn = read_connection_info(root, artifact_dir=artifact_dir)
         show(conn)

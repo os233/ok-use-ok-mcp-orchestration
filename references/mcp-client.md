@@ -11,12 +11,31 @@ $cli = Join-Path $HOME '.codex\skills\ok-use-ok-mcp-orchestration\scripts\mcp_cl
 .\.venv\Scripts\python.exe $cli --project . assert-idle --check-mcp
 ```
 
+## 显式启动与故障定位
+
+`start [--config src.config:config] [--wait-ready 45]` 使用当前解释器和项目工作目录运行 `-m ok mcp --port 0`，只支持默认产物目录。等待范围为 1–120 秒，单次网络调用有独立超时。配置会加载项目代码，必须使用可信项目与对应虚拟环境。Windows 隐藏启动，不请求管理员权限。使用 ok-script 运行环境已有的 psutil 核对父子关系。
+
+同项目启动请求通过 `logs/mcp/.startup.lock` 的操作系统文件锁串行化，文件存在不表示正在上锁。等待期间 `.startup.pid` 保存启动器 PID。即使等待超时，后续调用也会检查该 PID。不要靠删除文件重试。只有启动时确认归属且退出前再次核实实际服务 PID 与空闲状态，才能在授权范围内关闭本轮服务。
+
+| 结果 | 处理 |
+| --- | --- |
+| idle / busy | 退出码 0 / 3。按服务 pid 确认窗口或等待已有任务 |
+| launch_failed / process_exited | 检查解释器、项目目录、配置模块、进程权限和退出码 |
+| startup_timeout / startup_pending | 保留启动器 PID，使用 guide --wait-ready 60 续查 |
+| startup_lock_unavailable / invalid_pending_pid | 核对并发调用、目录写权限和待确认记录 |
+| unconfirmed_connection / connection_override_offline | 先核对现有进程和连接覆盖项，禁止盲目新建 |
+| instance_changed / ambiguous_instances | 停止输入与清理，重新核对服务归属 |
+
+以上故障返回非零。服务上线不保证窗口捕获和按键投递可用。若用户仅授权服务检查，止于空闲核对。
+
+服务未上线、窗口拒绝按键和截图设备准备失败分属不同阶段。先查 guide。只有用户授权启动可信项目且确认没有 GUI 正在接管时才执行 start。不要通过多次启动来修复输入权限或 WGC 错误。Windows 虚拟环境的启动器 PID 可能不同于实际监听进程 PID，收尾前必须核对服务归属和在线空闲。
+
 ## 连接与证据范围
 
 - `status` 看连接文件，`preflight` 另列本地 run、Git HEAD、工作区状态、项目版本和 CLI 环境安装版本。二者都不能证明服务在线。未带 `--check-mcp` 的 `assert-idle` 只检查本地记录。
 - 在线命令使用目标环境的 `ok.core.mcp_server.discover_mcp_servers` 和默认 `logs/mcp` 目录，可通过 `--artifact-dir` 指定自定义产物目录。CLI 内置连接逻辑，即使项目存在 `tools/mcp/_mcpx.py` 也不加载。版本或目录不兼容时，改用目标项目原生工具并按其实例记录核对。没有足够证据时只观察。
 - 框架从 `connections/<pid>-<port>.json` 和兼容快照 `connection.json` 发现服务，校验监听端口、PID 和可用的进程启动时间。CLI 要求唯一有效实例且项目目录匹配。若已设置 `MCP_CONNECTION`，其 PID、URL、令牌必须与发现结果一致。不要打印整个记录或写死端口。
-- 无在线实例时先核对 GUI 和项目启动约定。只有在授权启动该项目开发服务时才考虑 `.\.venv\Scripts\python.exe -m ok mcp --config src.config:config --port 0`。同项目 GUI 可能替换控制台服务。重启后重新预检。
+- 无在线实例时先核对 GUI 和项目启动约定。授权后优先用 start。需要检查进程早退的终端输出时，确认没有残留进程后才使用 `.\.venv\Scripts\python.exe -m ok mcp --config src.config:config --port 0`。同项目 GUI 可能替换控制台服务。重启后重新预检。
 - `--check-mcp` 复核工具列表、活跃 ID 和额外指定的 ID。`historical_runs` 仅表示记录早于当前进程。`unknown_runs` 或 `mcp_error` 均阻止交接。框架没有全局列举所有活动任务的工具，检查结果存在时间窗口。
 
 ## 连接异常时怎么处理

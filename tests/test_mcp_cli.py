@@ -23,6 +23,107 @@ class TestMcpCli(unittest.TestCase):
     def tearDown(self):
         os.chdir(self._orig_cwd)
 
+    def test_concurrent_start_rejected_by_project_lock(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            args = mcp_cli.build_parser().parse_args(["start"])
+            root = Path(tmp)
+            original = mcp_cli.start_service
+
+            def contender(*_):
+                return original(root, args)
+
+            with patch.object(mcp_cli, "launch_once", side_effect=contender) as launch:
+                result = original(root, args)
+            self.assertEqual(result["error"], "startup_lock_unavailable")
+            launch.assert_called_once()
+
+    def test_foreign_service_never_claimed(self):
+        child = Mock(pid=12)
+        child.poll.return_value = None
+        other = {"state": "idle", "idle": True, "pid": 13}
+        with (
+            tempfile.TemporaryDirectory() as tmp,
+            patch.dict(os.environ, {"MCP_CONNECTION": ""}),
+            patch.object(mcp_cli, "service_probe", side_effect=[{"state": "offline"}, other]),
+            patch.object(mcp_cli, "belongs_to_launcher", return_value=False),
+            patch.object(mcp_cli.subprocess, "Popen", return_value=child),
+        ):
+            rc, out = self._run_cli(["--project", tmp, "start"])
+            self.assertEqual(rc, 2)
+            self.assertEqual(json.loads(out)["error"], "instance_changed")
+            self.assertFalse(json.loads(out)["started"])
+            child.terminate.assert_not_called()
+
+    def test_start_only_once(self):
+        offline = {"state": "offline"}
+        ready = {"state": "idle", "idle": True, "pid": 45, "submitted": False}
+        child = Mock(pid=44)
+        child.poll.return_value = None
+        with (
+            tempfile.TemporaryDirectory() as tmp,
+            patch.dict(os.environ, {"MCP_CONNECTION": ""}),
+            patch.object(mcp_cli, "service_probe", side_effect=[offline, ready, ready]),
+            patch.object(mcp_cli, "belongs_to_launcher", return_value=True),
+            patch.object(mcp_cli.subprocess, "Popen", return_value=child) as launch,
+        ):
+            for first in (True, False):
+                rc, out = self._run_cli(["--project", tmp, "start"])
+                data = json.loads(out)
+                self.assertEqual(rc, 0)
+                self.assertEqual(data["pid"], 45)
+                self.assertIs(data["started"], first)
+                self.assertFalse(data["submitted"])
+            launch.assert_called_once()
+            self.assertEqual(launch.call_args.kwargs["cwd"], Path(tmp).resolve())
+
+    def test_no_launch_if_uncertain(self):
+        with (
+            tempfile.TemporaryDirectory() as tmp,
+            patch.object(mcp_cli.subprocess, "Popen") as spawn,
+        ):
+            for state in ("busy", "unconfirmed", "unavailable"):
+                probe = {"state": state, "idle": False, "submitted": False}
+                with patch.object(mcp_cli, "service_probe", return_value=probe):
+                    rc, out = self._run_cli(["--project", tmp, "start"])
+                    self.assertNotEqual(rc, 0)
+                    self.assertFalse(json.loads(out)["started"])
+            spawn.assert_not_called()
+
+    def test_start_failure_and_exit(self):
+        child = Mock(pid=42)
+        child.poll.return_value = 7
+        with (
+            tempfile.TemporaryDirectory() as tmp,
+            patch.dict(os.environ, {"MCP_CONNECTION": ""}),
+            patch.object(mcp_cli, "service_probe", return_value={"state": "offline"}),
+            patch.object(
+                mcp_cli.subprocess, "Popen", side_effect=[PermissionError("secret"), child]
+            ),
+        ):
+            for reason in ("launch_failed", "process_exited"):
+                rc, out = self._run_cli(["--project", tmp, "start"])
+                self.assertEqual(rc, 2)
+                self.assertEqual(json.loads(out)["error"], reason)
+                self.assertNotIn("secret", out)
+
+    def test_timeout_blocks_another_launch(self):
+        child = Mock(pid=42)
+        child.poll.return_value = None
+        with (
+            tempfile.TemporaryDirectory() as tmp,
+            patch.dict(os.environ, {"MCP_CONNECTION": ""}),
+            patch.object(mcp_cli, "service_probe", return_value={"state": "offline"}),
+            patch.object(mcp_cli, "is_pid_alive", return_value=True),
+            patch.object(mcp_cli.time, "monotonic", side_effect=[0, 60]),
+            patch.object(mcp_cli.subprocess, "Popen", return_value=child) as launch,
+        ):
+            for reason in ("startup_timeout", "startup_pending"):
+                rc, out = self._run_cli(["--project", tmp, "start"])
+                self.assertEqual(rc, 2)
+                self.assertEqual(json.loads(out)["error"], reason)
+            launch.assert_called_once()
+            child.terminate.assert_not_called()
+
     def test_guide_no_submission(self):
         with tempfile.TemporaryDirectory() as tmp:
             (Path(tmp) / "logs/mcp").mkdir(parents=True)
@@ -45,7 +146,12 @@ class TestMcpCli(unittest.TestCase):
             (Path(tmp) / "logs/mcp").mkdir(parents=True)
             client = Mock(connection={"pid": 7})
             client.tools.return_value = ["get_run_status"]
-            with patch.object(mcp_cli, "load_mcpx", side_effect=[SystemExit("no_live_instance"), client]), patch.object(mcp_cli.time, "sleep"):
+            with (
+                patch.object(
+                    mcp_cli, "load_mcpx", side_effect=[SystemExit("no_live_instance"), client]
+                ),
+                patch.object(mcp_cli.time, "sleep"),
+            ):
                 rc, out = self._run_cli(["--project", tmp, "guide", "--wait-ready", "15"])
             self.assertEqual(rc, 0)
             self.assertEqual(json.loads(out)["next"], "verify_window")
