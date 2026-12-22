@@ -193,6 +193,48 @@ class TestMcpCli(unittest.TestCase):
         self.assertEqual(done["latest_record"]["run_id"], "old")
         self.assertFalse(done["submitted"])
 
+    def test_recover_search_does_not_claim_or_resubmit(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.object(mcp_cli, "load_mcpx") as connect:
+            def save(rid, created, status):
+                directory = Path(tmp, "logs/mcp", rid)
+                directory.mkdir(parents=True)
+                data = dict(run_id=rid, state=status, phase="running", created_at=created,
+                            operation="run_task", result="private", error="private")
+                (directory / "status.json").write_text(json.dumps(data))
+
+            save("base", 10, "succeeded")
+            save("second", 12, "running")
+            save("first", 11, "succeeded")
+            args = ["--project", tmp, "recover"]
+            rc, raw = self._run_cli(args + ["--after", "base"])
+            result = json.loads(raw)
+            self.assertEqual(rc, 0)
+            self.assertEqual([r["run_id"] for r in result["candidates"]], ["first", "second"])
+            self.assertIsNone(result["run_id"])
+            self.assertFalse(result["submitted"])
+            self.assertNotIn("private", raw)
+            self.assertNotIn("idle", result)
+            rc, raw = self._run_cli(args + ["--run-id", "first"])
+            self.assertEqual(json.loads(raw)["next"], "review_result")
+            rc, raw = self._run_cli(args + ["--run-id", "second"])
+            self.assertEqual(json.loads(raw)["next"], "verify_online")
+            self.assertEqual(self._run_cli(args + ["--after", "missing"])[0], 2)
+            self.assertEqual(self._run_cli(args + ["--after", "second"])[0], 2)
+            save("tie", 12, "failed")
+            rc, raw = self._run_cli(args + ["--run-id", "tie"])
+            self.assertEqual(json.loads(raw)["next"], "inspect_failure")
+            with patch.object(Path, "iterdir", side_effect=OSError("private")):
+                rc, raw = self._run_cli(args + ["--after", "base"])
+                self.assertEqual(rc, 2)
+                self.assertNotIn("private", raw)
+            self.assertEqual(self._run_cli(args + ["--after", "second"])[0], 2)
+            self.assertEqual(self._run_cli(args + ["--run-id", "missing"])[0], 2)
+            save("invalid", 13, "private")
+            rc, raw = self._run_cli(args + ["--run-id", "invalid"])
+            self.assertEqual(rc, 2)
+            self.assertNotIn("private", raw)
+            connect.assert_not_called()
+
     def test_guide_no_submission(self):
         with tempfile.TemporaryDirectory() as tmp:
             (Path(tmp) / "logs/mcp").mkdir(parents=True)

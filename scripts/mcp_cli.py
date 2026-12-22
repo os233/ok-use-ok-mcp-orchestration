@@ -76,6 +76,11 @@ def build_parser():
     guide.add_argument("--wait-ready", type=int, choices=range(121), default=0, metavar="SECONDS")
     guide.set_defaults(check_mcp=True)
 
+    recover = sub.add_parser("recover", help="只读本地记录, 不连接服务或重投")
+    lookup = recover.add_mutually_exclusive_group(required=True)
+    lookup.add_argument("--run-id", type=run_identifier)
+    lookup.add_argument("--after", type=run_identifier, help="提交前记录的运行 ID")
+
     start = sub.add_parser("start", help="显式启动可信项目的 MCP, 不提交任务")
     start.add_argument("--config", default="src.config:config")
     start.add_argument(
@@ -903,6 +908,65 @@ def log_alerts(path):
     return alerts
 
 
+def recovery_record(directory):
+    data = local_record(directory / "status.json")
+    state = extract_status(data)
+    if state not in ACTIVE_STATES | TERMINAL_STATES:
+        return None
+    created = data.get("created_at")
+    operation = data.get("operation")
+    return {
+        "run_id": directory.name,
+        "state": state,
+        "created_at": created if _is_positive_finite(created) else None,
+        "operation": operation if isinstance(operation, str) and operation in SUBMISSIONS else None,
+    }
+
+
+def recover_local(directory, args):
+    """Local evidence cannot establish online idleness or authorize another submission."""
+    result = {
+        "scope": "local", "submitted": False, "run_id": args.run_id, "next": "inspect_records",
+    }
+    if args.run_id:
+        record = recovery_record(directory / args.run_id)
+        if not record:
+            return result, 2
+        state = record["state"]
+        if state in ACTIVE_STATES:
+            result["next"] = "verify_online"
+        else:
+            result["next"] = "review_result" if state == "succeeded" else "inspect_failure"
+        return {**result, "record": record}, 0
+
+    anchor = recovery_record(directory / args.after)
+    if not anchor or anchor["created_at"] is None:
+        return {**result, "error": "unverified_anchor"}, 2
+    candidates = []
+    uncertain = 0
+    try:
+        for entry in directory.iterdir():
+            if entry.name == args.after or not re.fullmatch(r"[a-zA-Z0-9_-]+", entry.name):
+                continue
+            if not (entry / "status.json").is_file() and not (
+                re.fullmatch("[0-9a-f]{32}", entry.name) and entry.is_dir()
+            ):
+                continue
+            record = recovery_record(entry)
+            if not record or record["created_at"] in (None, anchor["created_at"]):
+                uncertain += 1
+            elif record["created_at"] > anchor["created_at"]:
+                candidates.append(record)
+    except OSError:
+        return {**result, "error": "scan_failed"}, 2
+    candidates.sort(key=lambda row: (row["created_at"], row["run_id"]))
+    result.update(candidates=candidates, uncertain_count=uncertain, after=args.after)
+    if not candidates or uncertain:
+        return result, 2
+    result["next"] = "verify_ownership"
+    return result, 0
+
+
 def guide_runs(root, args):
     deadline = time.monotonic() + args.wait_ready
     while True:
@@ -1063,6 +1127,10 @@ def main(argv=None):
         parser.error("timeout and interval must be positive, stall-timeout must be nonnegative")
     root = Path(args.project).resolve(strict=True)
     artifact_dir = getattr(args, "artifact_dir", DEFAULT_ARTIFACT_DIR)
+    if args.cmd == "recover":
+        result, code = recover_local(root / artifact_dir, args)
+        show(result)
+        return code
     if args.cmd == "start":
         result = start_service(root, args)
         show(result)
