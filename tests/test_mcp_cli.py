@@ -23,6 +23,34 @@ class TestMcpCli(unittest.TestCase):
     def tearDown(self):
         os.chdir(self._orig_cwd)
 
+    def test_guide_no_submission(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            (Path(tmp) / "logs/mcp").mkdir(parents=True)
+            for status, code, action in [
+                ("running", 3, "wait"), ("succeeded", 0, "verify_result"),
+                ("failed", 4, "inspect_failure"), ("bad", 2, "inspect_records"),
+            ]:
+                client = Mock(connection={"pid": 7, "token": "hidden"})
+                client.tools.return_value = ["get_run_status"]
+                client.call.return_value = {"run_id": "abc", "state": status}
+                with patch.object(mcp_cli, "load_mcpx", return_value=client):
+                    rc, out = self._run_cli(["--project", tmp, "guide", "--run-id", "abc"])
+                self.assertEqual(rc, code)
+                self.assertEqual(json.loads(out)["next"], action)
+                self.assertNotIn("hidden", out)
+                client.call.assert_called_once_with("get_run_status", {"run_id": "abc"})
+
+    def test_guide_waits_for_startup_only(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            (Path(tmp) / "logs/mcp").mkdir(parents=True)
+            client = Mock(connection={"pid": 7})
+            client.tools.return_value = ["get_run_status"]
+            with patch.object(mcp_cli, "load_mcpx", side_effect=[SystemExit("no_live_instance"), client]), patch.object(mcp_cli.time, "sleep"):
+                rc, out = self._run_cli(["--project", tmp, "guide", "--wait-ready", "15"])
+            self.assertEqual(rc, 0)
+            self.assertEqual(json.loads(out)["next"], "verify_window")
+            client.call.assert_not_called()
+
     def _run_cli(self, argv):
         buf = io.StringIO()
         with contextlib.redirect_stdout(buf):

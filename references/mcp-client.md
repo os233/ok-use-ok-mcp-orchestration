@@ -80,3 +80,21 @@ $run = '替换为真实ID'
 - 退出码 `0` 表示命令完成（未等待时仅表示调用返回）；`1` 表示请求、连接或本地读取出错；`2` 表示参数错误（非法 JSON、缺失文件）或安全/空闲检查未通过；`3` 表示等待超时或停滞，任务可能仍在执行；`4` 表示等待到失败或取消。旧 `--force` 仍执行检查。
 - 提交加 `--wait` 会依次输出提交和等待两个 JSON 对象。按 `run_id` 查 `logs/mcp/<run_id>/status.json` 和 `run.log`。CLI 对常用 run 和截图只给摘要，其他通用 `call` 结果可能含本机信息，分享前筛选。
 - `shot` 落盘并显示来源、尺寸、`captured_at` 与 `cached` 等可用字段。运行中可能只有缓存帧。实时结果另用 ok-use 在同一目标窗口核实。详见 [交接与恢复](handoff.md)。
+
+## 从用户目标到下一步
+
+```powershell
+& $ProjectPython $McpCli --project $ProjectRoot guide --wait-ready 30
+& $ProjectPython $McpCli --project $ProjectRoot guide --run-id $run
+```
+
+返回单个 JSON。`--wait-ready` 范围 0–120 秒，默认 0。仅在 `no_live_instance` 时等待，网络调用自身有超时。不会重试提交。`--run-id` 必须取自当前任务。输出不含连接令牌或原始日志。
+
+| state | 下一步 | 退出码 |
+| --- | --- | --- |
+| idle | 确认唯一窗口和画面，提交前再次检查空闲 | 0 |
+| busy | 按 `active_ids` 确认归属，只等待已有 ID，多条时排查 | 3 |
+| offline / unavailable / unconfirmed | 核查服务、权限、实例与记录，保持只读 | 2 |
+| terminal | 成功核对实际画面，失败或取消查对应日志 | 成功 0，失败或取消 4 |
+
+`idle=true` 仅说明本次执行器检查空闲。失败的任务也能释放执行器。已知 ID 返回终态时不要重新提交。单条提交不加 `--wait`，立即保存 ID，再单独等待。旧版带等待的提交可能打印两份 JSON。报告按“已完成的业务结果、运行 ID 与证据、恢复状态、剩余未知”组织。

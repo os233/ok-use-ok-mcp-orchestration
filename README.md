@@ -27,3 +27,21 @@ $skill = Join-Path $HOME '.codex\skills\ok-use-ok-mcp-orchestration'
 CLI 检查无法锁住其他客户端或桌面。等待结束后还需检查任务终态与实际画面。凭据、日志与截图只保留在本地。
 
 采用 [MIT 许可证](LICENSE)，版权归 [os233](https://github.com/os233)。
+
+## 从用户目标到下一步
+
+```powershell
+& $ProjectPython $McpCli --project $ProjectRoot guide --wait-ready 30
+& $ProjectPython $McpCli --project $ProjectRoot guide --run-id $run
+```
+
+返回单个 JSON。`--wait-ready` 范围 0–120 秒，默认 0。仅在 `no_live_instance` 时等待，网络调用自身有超时。不会重试提交。`--run-id` 必须取自当前任务。输出不含连接令牌或原始日志。
+
+| state | 下一步 | 退出码 |
+| --- | --- | --- |
+| idle | 确认唯一窗口和画面，提交前再次检查空闲 | 0 |
+| busy | 按 `active_ids` 确认归属，只等待已有 ID，多条时排查 | 3 |
+| offline / unavailable / unconfirmed | 核查服务、权限、实例与记录，保持只读 | 2 |
+| terminal | 成功核对实际画面，失败或取消查对应日志 | 成功 0，失败或取消 4 |
+
+`idle=true` 仅说明本次执行器检查空闲。失败的任务也能释放执行器。已知 ID 返回终态时不要重新提交。单条提交不加 `--wait`，立即保存 ID，再单独等待。旧版带等待的提交可能打印两份 JSON。报告按“已完成的业务结果、运行 ID 与证据、恢复状态、剩余未知”组织。

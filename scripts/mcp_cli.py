@@ -67,6 +67,11 @@ def build_parser():
     for command in (preflight, idle):
         command.add_argument("--check-mcp", action="store_true", help="核对在线实例和 run")
 
+    guide = sub.add_parser("guide", help="在线只读检查, 输出状态和下一步")
+    guide.add_argument("--run-id", type=run_identifier)
+    guide.add_argument("--wait-ready", type=int, choices=range(121), default=0, metavar="SECONDS")
+    guide.set_defaults(check_mcp=True)
+
     sub.add_parser("tools", help="列出 MCP 工具")
     sub.add_parser("status", help="只读显示连接文件摘要")
     tasks = sub.add_parser("tasks", help="列出已注册任务")
@@ -538,6 +543,8 @@ def checked_runs(root, client=None, run_id=None, artifact_dir=DEFAULT_ARTIFACT_D
                 updated[rid] = state
                 if state in ACTIVE_STATES:
                     runs["active_runs"].append({"run_id": rid, "status": state})
+        if run_id:
+            runs["requested_status"] = updated.get(run_id)
         latest = runs.get("latest_run")
         if latest and latest["run_id"] in updated:
             latest["status"] = updated[latest["run_id"]]
@@ -743,6 +750,49 @@ def write_retro(root, args):
     return 0
 
 
+def guidance(report, runs, run_id, confirmed):
+    active = runs["active_runs"]
+    missing = report.get("mcp_error") == "no_live_instance"
+    status = runs.get("requested_status")
+    if "mcp_error" in report or "scan_error" in report or not report.get("mcp_reachable"):
+        state, action = ("offline" if missing else "unavailable"), "check_service"
+    elif runs["unknown_runs"] or (run_id and status not in ACTIVE_STATES | TERMINAL_STATES):
+        state, action = "unconfirmed", "inspect_records"
+    elif active:
+        state, action = "busy", "wait" if len(active) == 1 else "inspect_records"
+    elif not confirmed:
+        state, action = "unconfirmed", "inspect_records"
+    elif run_id:
+        state, action = "terminal", "verify_result" if status == "succeeded" else "inspect_failure"
+    else:
+        state, action = "idle", "verify_window"
+    return {
+        "state": state, "next": action, "run_id": run_id, "status": status,
+        "pid": report.get("connection", {}).get("pid"),
+        "idle": state in ("terminal", "idle"),
+        "active_ids": [row["run_id"] for row in active],
+        "unknown_count": len(runs["unknown_runs"]),
+        "historical_count": len(runs["historical_runs"]),
+        "submitted": False,
+    }
+
+
+def guide_runs(root, args):
+    deadline = time.monotonic() + args.wait_ready
+    while True:
+        result = inspect_runs(root, args)
+        remaining = deadline - time.monotonic()
+        if result["state"] != "offline" or remaining <= 0:
+            break
+        time.sleep(min(2, remaining))
+    show(result)
+    if result["state"] == "busy":
+        return 3
+    if not result["idle"]:
+        return 2
+    return 4 if result["next"] == "inspect_failure" else 0
+
+
 def inspect_runs(root, args):
     artifact_dir = getattr(args, "artifact_dir", DEFAULT_ARTIFACT_DIR)
     online = args.check_mcp
@@ -800,6 +850,8 @@ def inspect_runs(root, args):
         and "scan_error" not in report
         and Path(root, artifact_dir).is_dir()
     )
+    if args.cmd == "guide":
+        return guidance(report, runs, args.run_id, confirmed)
     if args.cmd == "assert-idle":
         show({**report, **runs, "idle": confirmed})
         return 0 if confirmed else 2
@@ -868,6 +920,8 @@ def main(argv=None):
         conn = read_connection_info(root, artifact_dir=artifact_dir)
         show(conn)
         return 0 if conn["exists"] and "error" not in conn else 1
+    if args.cmd == "guide":
+        return guide_runs(root, args)
     if args.cmd in ("preflight", "assert-idle"):
         return inspect_runs(root, args)
     if args.cmd == "retro-init":
