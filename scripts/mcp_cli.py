@@ -93,6 +93,7 @@ def build_parser():
     sub.add_parser("status", help="只读显示连接文件摘要")
     tasks = sub.add_parser("tasks", help="列出已注册任务")
     tasks.add_argument("--grep", help="按文本筛选任务")
+    sub.add_parser("warmup", help="空闲时验证新截图, 不提交任务")
     sub.add_parser("shot", help="截图落盘并打印来源与尺寸")
 
     call = sub.add_parser("call", help="调用 MCP 工具")
@@ -1131,7 +1132,7 @@ def tool_request(args, root, parser=None):
         return "run_code", {"source": target.read_text(encoding="utf-8-sig")}
     if args.cmd == "tasks":
         return "list_tasks", {}
-    if args.cmd == "shot":
+    if args.cmd in ("shot", "warmup"):
         return "screenshot", {}
 
     args_file = getattr(args, "args_file", None)
@@ -1222,6 +1223,46 @@ def main(argv=None):
         return run_online(client, root, args, preparsed=preparsed)
 
 
+def prepare_submission(client, root, args, tool, artifact_dir):
+    pid = client.connection["pid"]
+    anchor = getattr(args, "expected_latest", None)
+    expected = getattr(args, "expected_pid", None)
+    report = {"pid": pid, "capture_ready": False, "submitted": False}
+    while True:
+        runs = checked_runs(root, client, artifact_dir=artifact_dir)
+        if not idle(runs):
+            return {**report, **runs, "capture_ready": False, "reason": "busy_or_unconfirmed"}
+        if expected is not None or anchor is not None:
+            latest = runs["latest_run"]
+            if not expected or expected != pid or anchor != (latest["run_id"] if latest else "."):
+                return {"reason": "handoff_mismatch"}
+        if tool == "reload_tasks" or report["capture_ready"] or report.get("attempts") == 3:
+            return report
+        report["attempts"] = report.get("attempts", 0) + 1
+        try:
+            frame = unwrap_payload(client.call("screenshot", {}, timeout=7))
+        except McpError as exc:
+            if str(exc) != "tool_error":
+                raise
+            report["reason"] = "capture_failed"
+        else:
+            path = frame.get("path") if isinstance(frame, dict) else None
+            if (
+                isinstance(path, str)
+                and frame.get("cached") is False
+                and all(type(frame.get(k)) is int and frame[k] > 0 for k in ("width", "height"))
+                and Path(path).is_absolute()
+                and Path(path).is_relative_to(root / artifact_dir)
+                and Path(path).is_file() and Path(path).stat().st_size
+            ):
+                report.pop("reason", None)
+                report.update(screenshot_summary(frame, root), capture_ready=True)
+                continue
+            report["reason"] = "invalid_or_cached_frame"
+        if report["attempts"] < 3:
+            time.sleep(0.5)
+
+
 def run_online(client, root, args, preparsed=None):
     artifact_dir = getattr(args, "artifact_dir", DEFAULT_ARTIFACT_DIR)
     if args.cmd == "tools":
@@ -1231,22 +1272,14 @@ def run_online(client, root, args, preparsed=None):
         return wait_for_result(client, root, args.run_id, args)
 
     tool, payload = preparsed if preparsed is not None else tool_request(args, root)
-    if tool in SUBMISSIONS:
-        runs = checked_runs(root, client, artifact_dir=artifact_dir)
-        if not idle(runs):
-            show({"blocked": True, "reason": "busy_or_unconfirmed", **runs})
+    if tool in SUBMISSIONS or args.cmd == "warmup":
+        report = prepare_submission(client, root, args, tool, artifact_dir)
+        if report.get("reason"):
+            show({**report, "blocked": True, "submitted": False})
             return 2
-        pid = getattr(args, "expected_pid", None)
-        anchor = getattr(args, "expected_latest", None)
-        if pid is not None or anchor is not None:
-            latest = runs["latest_run"]
-            current = latest["run_id"] if latest else "."
-            if not pid or pid != client.connection["pid"] or anchor != current:
-                show({
-                    "blocked": True, "submitted": False, "reason": "handoff_mismatch",
-                    "next": "guide",
-                })
-                return 2
+        if args.cmd == "warmup":
+            show(report)
+            return 0
     result = client.call(tool, payload)
     if tool == "screenshot":
         show(screenshot_summary(result, root))

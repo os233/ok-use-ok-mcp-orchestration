@@ -497,6 +497,7 @@ class TestMcpCli(unittest.TestCase):
         directory.mkdir(parents=True)
         client = Mock()
         client.connection = {
+            "pid": 41,
             "process_start_time": 100,
             "pid_alive": True,
             "url": "http://127.0.0.1:8765/mcp",
@@ -538,11 +539,66 @@ class TestMcpCli(unittest.TestCase):
                     self.assertEqual(rc, 2)
                     self.assertFalse(json.loads(out)["submitted"])
                     client.call.assert_not_called()
-        client.call.return_value = {"run_id": "new", "state": "queued"}
+        client.call.side_effect = [
+            {"path": str(directory / "probe.py"), "cached": False, "width": 12, "height": 8},
+            {"run_id": "new", "state": "queued"},
+        ]
         rc, _ = self._run_cli(args + [
             "run-task", "task.py", "--expected-pid", "41", "--expected-latest", "done"
         ])
         self.assertEqual(rc, 0)
+        calls = [c.args[0] for c in client.call.call_args_list]
+        self.assertEqual(calls, ["screenshot", "run_task"])
+
+    @patch.object(mcp_cli.time, "sleep")
+    def test_warmup_recovers_without_task(self, sleep):
+        directory, client, args = self._project()
+        path = directory / "frame.png"
+        path.write_bytes(b"frame")
+        client.connection["pid"] = 41
+        client.call.side_effect = [
+            mcp_cli.McpError("tool_error"),
+            dict(path=str(path), cached=False, width=1920, height=1080),
+        ]
+        rc, out = self._run_cli(args + ["warmup"])
+        report = json.loads(out)
+        self.assertEqual(rc, 0)
+        self.assertTrue(report["capture_ready"])
+        self.assertFalse(report["submitted"])
+        self.assertEqual(report["attempts"], 2)
+        sleep.assert_called_once_with(0.5)
+
+    @patch.object(mcp_cli.time, "sleep")
+    def test_invalid_capture_blocks_submission(self, sleep):
+        directory, client, args = self._project()
+        path = directory / "task.py"
+        path.write_text("pass")
+        frame = dict(path=str(path), cached=False, width=1920, height=1080)
+        for change in (dict(cached=True), dict(width=0), dict(path=""), dict(cached=None)):
+            client.call.reset_mock()
+            client.call.return_value = dict(frame, **change)
+            rc, out = self._run_cli(args + ["run-task", str(path)])
+            self.assertEqual(rc, 2)
+            self.assertFalse(json.loads(out)["submitted"])
+            self.assertEqual([c.args[0] for c in client.call.call_args_list], ["screenshot"] * 3)
+
+    def test_handoff_changes_during_capture(self):
+        directory, client, args = self._project()
+        path = directory / "task.py"
+        path.write_text("pass")
+        client.connection["pid"] = 41
+
+        def capture(*args, **kwargs):
+            (directory / "new").mkdir()
+            (directory / "new/status.json").write_text('{"run_id":"new","state":"succeeded"}')
+            return dict(path=str(path), cached=False, width=1920, height=1080)
+
+        client.call.side_effect = capture
+        rc, out = self._run_cli(args + [
+            "run-task", str(path), "--expected-pid", "41", "--expected-latest", ".",
+        ])
+        self.assertEqual(rc, 2)
+        self.assertEqual(json.loads(out)["reason"], "handoff_mismatch")
         client.call.assert_called_once()
 
     def test_all_submissions_blocked_when_busy(self):
@@ -807,7 +863,7 @@ class TestStandaloneTransport(unittest.TestCase):
     def test_error_response_never_exposes_tool_output(self):
         self.result = {"isError": True, "content": [{"type": "text", "text": "PRIVATE"}]}
         with self.assertRaises(RuntimeError) as error:
-            self.invoke("call", "run_code", '{"source":"pass"}')
+            self.invoke("shot")
         self.assertNotIn("PRIVATE", str(error.exception))
         self.assertEqual(self.requests[-1][0], "DELETE")
 

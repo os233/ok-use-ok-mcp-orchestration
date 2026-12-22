@@ -37,7 +37,7 @@ description: 在 ok-nte 等 ok-script 项目中协调 ok-use 窗口观察与 MCP
 
 1. 确认可信项目、解释器、GUI 与授权范围。先运行 `guide`。只读检查、恢复已有运行 ID 或仅要求等待时，不启动进程。
 2. 仅在确认需要启动且状态为 `offline` 时运行 `start --wait-ready 60`。测轴使用配套 workflow 的 start 注入预设，两个入口选一个。已有实例、失联或无法核实状态时停止新建。
-3. 核对 `started`、`launcher_pid`、`pid`、`idle` 和 `submitted=false`。再做在线预检和窗口确认。超时只查 guide，不自动重启、重投或清理其他实例。交接时说明哪个进程由本轮创建。见[启动诊断](references/mcp-client.md)。
+3. 核对 `started`、`launcher_pid`、`pid`、`idle` 和 `submitted=false`。运行 `warmup` 确认同一 PID 的 `capture_ready=true` 和 `cached=false`，再做在线预检和窗口确认。提交 run-task、run-code 前自动复核新帧，失败时不提交。普通 shot 仍可查看运行中缓存。超时只查 guide，不自动重启、重投或清理其他实例。交接时说明哪个进程由本轮创建。见[启动诊断](references/mcp-client.md)。
 
 ## 先理解一句话目标
 

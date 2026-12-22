@@ -55,7 +55,7 @@ $cli = Join-Path $HOME '.codex\skills\ok-use-ok-mcp-orchestration\scripts\mcp_cl
 
 目标以管理员权限（高完整性）运行时，非提权 MCP 的 WGC 捕获可能报 `Selected capture method is not supported`。核实权限差异并获得提权授权后，通过管理员终端或 ok-use 的 `launch(elevated=True)` 启动同项目 MCP。重新运行 `preflight --check-mcp` 核实实例，再用 `shot` 和 ok-use 实时截图核对目标画面。
 
-提权 MCP 冷启动后，首次 `run-task` 若仍报上述错误，仅当该 run 已失败且 `phase == "preparing"`，并且 `assert-idle --check-mcp --run-id <ID>` 通过、`active_runs` 为空时，才可重试一次。若已进入 `phase == "running"` 或阶段不明，严禁重投。
+冷启动时设备线程可能尚未设置 capture_method，服务已在线也会报上述错误。启动后用 `warmup` 确认截图，最多请求三次，间隔 0.5 秒。仅接受非缓存、尺寸有效且已落盘的新帧。失败先查 guide、窗口和权限。只重试截图，不自动重投任务。
 
 ## 选对执行入口
 
