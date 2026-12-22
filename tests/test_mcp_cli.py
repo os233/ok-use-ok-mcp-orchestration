@@ -518,6 +518,33 @@ class TestMcpCli(unittest.TestCase):
         self.assertEqual(rc, 2)
         self.assertEqual(json.loads(out)["active_runs"], [{"run_id": "busy", "status": "stopping"}])
 
+    def test_guarded_submission_checks_actual_client_and_latest_record(self):
+        """A stale handoff must not submit to a replacement service or after a new job."""
+        directory, client, args = self._project()
+        client.connection["pid"] = 41
+        (directory.parents[1] / "task.py").write_text("pass")
+        (directory / "probe.py").write_text("pass")
+        (directory / "done").mkdir()
+        (directory / "done" / "status.json").write_text('{"run_id":"done","state":"succeeded"}')
+        for command in (["run-task", "task.py"], ["run-code", "logs/mcp/probe.py"]):
+            for flags in (
+                ["--expected-pid", "42", "--expected-latest", "done"],
+                ["--expected-pid", "41", "--expected-latest", "."],
+                ["--expected-pid", "41"],
+                ["--expected-latest", "done"],
+            ):
+                with self.subTest(command=command, flags=flags):
+                    rc, out = self._run_cli(args + command + flags)
+                    self.assertEqual(rc, 2)
+                    self.assertFalse(json.loads(out)["submitted"])
+                    client.call.assert_not_called()
+        client.call.return_value = {"run_id": "new", "state": "queued"}
+        rc, _ = self._run_cli(args + [
+            "run-task", "task.py", "--expected-pid", "41", "--expected-latest", "done"
+        ])
+        self.assertEqual(rc, 0)
+        client.call.assert_called_once()
+
     def test_all_submissions_blocked_when_busy(self):
         """The generic tool call must not bypass the same check as the shortcuts."""
         directory, client, args = self._project()

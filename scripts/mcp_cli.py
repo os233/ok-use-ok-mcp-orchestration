@@ -106,6 +106,8 @@ def build_parser():
     for name, help_text in (("run-task", "提交 Task 文件"), ("run-code", "提交探针文件")):
         run = sub.add_parser(name, help=help_text)
         run.add_argument("file_path")
+        run.add_argument("--expected-pid", type=int, help="委派预检确认的服务 PID")
+        run.add_argument("--expected-latest", help="预检时最新 run ID, 空记录用点号")
         run.add_argument("--wait", action="store_true")
         add_wait_options(run)
         run.add_argument("--force", action="store_true", help="兼容旧命令, 仍会核实活跃 run")
@@ -1234,6 +1236,17 @@ def run_online(client, root, args, preparsed=None):
         if not idle(runs):
             show({"blocked": True, "reason": "busy_or_unconfirmed", **runs})
             return 2
+        pid = getattr(args, "expected_pid", None)
+        anchor = getattr(args, "expected_latest", None)
+        if pid is not None or anchor is not None:
+            latest = runs["latest_run"]
+            current = latest["run_id"] if latest else "."
+            if not pid or pid != client.connection["pid"] or anchor != current:
+                show({
+                    "blocked": True, "submitted": False, "reason": "handoff_mismatch",
+                    "next": "guide",
+                })
+                return 2
     result = client.call(tool, payload)
     if tool == "screenshot":
         show(screenshot_summary(result, root))
