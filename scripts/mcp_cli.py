@@ -762,9 +762,12 @@ def write_retro(root, args):
 
 def guidance(report, runs, run_id, confirmed):
     active = runs["active_runs"]
+    verified = (
+        report.get("mcp_reachable") and "mcp_error" not in report and "scan_error" not in report
+    )
     missing = report.get("mcp_error") == "no_live_instance"
     status = runs.get("requested_status")
-    if "mcp_error" in report or "scan_error" in report or not report.get("mcp_reachable"):
+    if not verified:
         state, action = ("offline" if missing else "unavailable"), "check_service"
     elif runs["unknown_runs"] or (run_id and status not in ACTIVE_STATES | TERMINAL_STATES):
         state, action = "unconfirmed", "inspect_records"
@@ -781,7 +784,9 @@ def guidance(report, runs, run_id, confirmed):
         **({"error": report["mcp_error"]} if "mcp_error" in report else {}),
         "pid": report.get("connection", {}).get("pid"),
         "idle": state in ("terminal", "idle"),
-        "active_ids": [row["run_id"] for row in active],
+        "active_ids": [row["run_id"] for row in active] if verified else [],
+        "unverified_ids": [] if verified else [row["run_id"] for row in active],
+        "latest_record": runs.get("latest_run"),
         "unknown_count": len(runs["unknown_runs"]),
         "historical_count": len(runs["historical_runs"]),
         "submitted": False,

@@ -174,6 +174,25 @@ class TestMcpCli(unittest.TestCase):
             rc, out = self._run_cli(["doctor", "desktop"])
         self.assertEqual((rc, json.loads(out)["missing"]), (0, []))
 
+    def test_guide_separates_unverified_records_and_current_tasks(self):
+        runs = dict(active_runs=[{"run_id": "old"}], historical_runs=[], unknown_runs=[],
+                    latest_run={"run_id": "old", "status": "running"})
+        offline = mcp_cli.guidance({"mcp_error": "no_live_instance"}, runs, None, False)
+        self.assertEqual(offline["active_ids"], [])
+        self.assertEqual(offline["unverified_ids"], ["old"])
+        self.assertFalse(offline["idle"])
+        live = {"mcp_reachable": True, "connection": {"pid": 7}}
+        busy = mcp_cli.guidance(live, runs, None, False)
+        self.assertEqual(busy["active_ids"], ["old"])
+        self.assertEqual(busy["unverified_ids"], [])
+        self.assertEqual(busy["next"], "wait")
+        runs.update(active_runs=[], requested_status="succeeded")
+        done = mcp_cli.guidance(live, runs, "one", True)
+        self.assertEqual(done["next"], "verify_result")
+        self.assertEqual(done["run_id"], "one")
+        self.assertEqual(done["latest_record"]["run_id"], "old")
+        self.assertFalse(done["submitted"])
+
     def test_guide_no_submission(self):
         with tempfile.TemporaryDirectory() as tmp:
             (Path(tmp) / "logs/mcp").mkdir(parents=True)
