@@ -2,6 +2,7 @@
 
 import argparse
 import http.client
+import importlib.util
 import io
 import json
 import math
@@ -60,6 +61,9 @@ def build_parser():
         help="MCP 产物目录 (默认 logs/mcp)",
     )
     sub = parser.add_subparsers(dest="cmd", required=True)
+
+    doctor = sub.add_parser("doctor", help="Check dependencies without contacting MCP")
+    doctor.add_argument("mode", choices=("online", "start", "desktop"))
 
     preflight = sub.add_parser("preflight", help="检查本地连接、run 与版本基线")
     idle = sub.add_parser("assert-idle", help="有活跃或未确认的 run 时返回 2")
@@ -1024,9 +1028,27 @@ def tool_request(args, root, parser=None):
     return args.tool, payload
 
 
+def dependency_report(mode):
+    packages = {"ok_use": "ok-use"} if mode == "desktop" else {"ok": "ok-script"}
+    if mode == "start":
+        packages["psutil"] = "psutil"
+    missing = [pkg for name, pkg in packages.items() if not importlib.util.find_spec(name)]
+    hints = []
+    if missing:
+        if mode == "desktop":
+            hints.append("Use ok-use Python. For a new tool environment: uv tool install ok-use")
+        else:
+            hints.append("Use project Python and restore host dependencies per its README.")
+    return {"mode": mode, "missing": missing, "hints": hints, "submitted": False}
+
+
 def main(argv=None):
     parser = build_parser()
     args = parser.parse_args(argv)
+    if args.cmd == "doctor":
+        report = dependency_report(args.mode)
+        show(report)
+        return 2 if report["missing"] else 0
     if hasattr(args, "poll_interval") and (
         args.timeout <= 0
         or args.stall_timeout < 0

@@ -147,6 +147,33 @@ class TestMcpCli(unittest.TestCase):
             with patch.object(Path, "open", side_effect=PermissionError):
                 self.assertIsNone(mcp_cli.log_alerts(log))
 
+    def test_doctor_does_not_contact_or_start_service(self):
+        with (
+            patch.object(mcp_cli, "load_mcpx") as connect,
+            patch.object(mcp_cli, "start_service") as start,
+            patch("importlib.util.find_spec", side_effect=lambda name: name != "psutil"),
+        ):
+            rc, out = self._run_cli(["doctor", "online"])
+            self.assertEqual((rc, json.loads(out)["missing"]), (0, []))
+            rc, out = self._run_cli(["doctor", "start"])
+            self.assertEqual((rc, json.loads(out)["missing"]), (2, ["psutil"]))
+            self.assertTrue(json.loads(out)["hints"])
+            connect.assert_not_called()
+            start.assert_not_called()
+
+    def test_doctor_reports_wrong_interpreter(self):
+        for mode, package in (("online", "ok-script"), ("desktop", "ok-use")):
+            with patch("importlib.util.find_spec", return_value=None):
+                rc, out = self._run_cli(["doctor", mode])
+            self.assertEqual(rc, 2)
+            self.assertEqual(json.loads(out)["missing"], [package])
+            self.assertTrue(json.loads(out)["hints"])
+
+    def test_desktop_does_not_require_host(self):
+        with patch("importlib.util.find_spec", side_effect=lambda name: name == "ok_use"):
+            rc, out = self._run_cli(["doctor", "desktop"])
+        self.assertEqual((rc, json.loads(out)["missing"]), (0, []))
+
     def test_guide_no_submission(self):
         with tempfile.TemporaryDirectory() as tmp:
             (Path(tmp) / "logs/mcp").mkdir(parents=True)

@@ -2,6 +2,22 @@
 
 在 ok-nte 等 ok-script 项目中，让 ok-use 观察窗口、ok-script MCP 独占执行任务，再用实际画面核对结果。适合排查任务卡住、重载后行为未变、领奖未生效和跨语言 OCR 问题。
 
+## 安装与依赖自检
+
+按下方「使用」安装技能目录。脚本使用实际加载的技能路径。离线查记录只需 Python 3.12 标准库。在线操作复用目标项目安装的 ok-script，启动服务还要 psutil。单独使用桌面 Python 客户端时，按 [ok-use](https://github.com/ok-oldking/ok-use) 说明安装并配置服务，新环境可用 `uv tool install ok-use`。直接用已配置的 ok-use MCP 看图无需再安装 Python 客户端。
+
+在项目根目录运行。示例采用用户级技能与 uv 工具环境，按实际路径替换。
+
+```powershell
+$cli = "$HOME/.codex/skills/ok-use-ok-mcp-orchestration/scripts/mcp_cli.py"
+.\.venv\Scripts\python.exe $cli doctor online
+.\.venv\Scripts\python.exe $cli doctor start
+$desktop = Join-Path (uv tool dir) "ok-use/Scripts/python.exe"
+& $desktop $cli doctor desktop
+```
+
+按场景选一项。退出码 2 时先核对解释器，再按 `missing`、`hints` 和宿主安装说明补齐。检查不会导入业务代码、安装软件或连接服务。通过后仍需在线预检。
+
 ## 显式启动开发服务
 
 在受信任的宿主项目根目录运行。下面使用用户目录安装的技能，项目内有旧副本时请核对实际路径和 `--help`。

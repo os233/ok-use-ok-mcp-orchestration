@@ -7,6 +7,16 @@ description: 在 ok-nte 等 ok-script 项目中协调 ok-use 窗口观察与 MCP
 
 同一窗口同一时间只交给一方输入。两套工具的会话、帧和坐标各自独立。只使用可见 UI、系统输出和普通输入。遵守当前项目约定和用户对后台、资源消耗及操作范围的限制。
 
+## 首次使用与环境变更
+
+按当前任务自动做一次只读依赖检查，使用实际加载的 `scripts/mcp_cli.py`。环境未变时复用结果。已有运行 ID 时优先续查，不为检查中断任务。缺项先核对解释器，再给安装指引，未经授权不安装、不改配置。
+
+- 本地 `status`、离线记录检查只用 Python 3.12 标准库。只用 ok-use MCP 观察窗口时确认工具可用即可。
+- 在线 guide、预检和任务操作前用项目解释器运行 `mcp_cli.py doctor online`，需要宿主的 ok-script。要启动服务时改用 `doctor start`，额外检查 psutil。按目标项目的锁文件和安装说明恢复依赖，勿单独升级框架。
+- 用 Python 操作桌面前切到 ok-use 解释器运行 `mcp_cli.py doctor desktop`。全新工具环境可用 `uv tool install ok-use`，再按 [ok-use 安装说明](https://github.com/ok-oldking/ok-use) 配置服务与 Agent。已有工具先核对路径。
+
+`doctor` 只查模块是否可发现。退出码 2 时查看 `missing` 和 `hints`。退出码 0 后仍需按下文确认实例、窗口和权限。它不启动服务、不检查实际可控性。
+
 ## 用户要拉起或恢复进程
 
 1. 确认可信项目、解释器、GUI 与授权范围。先运行 `guide`。只读检查、恢复已有运行 ID 或仅要求等待时，不启动进程。
