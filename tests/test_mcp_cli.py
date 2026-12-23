@@ -23,6 +23,61 @@ class TestMcpCli(unittest.TestCase):
     def tearDown(self):
         os.chdir(self._orig_cwd)
 
+    def test_close_only_owned_idle_instance(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            directory = root / "logs/mcp"
+            directory.mkdir(parents=True)
+            receipt = directory / ".started.json"
+            args = mcp_cli.build_parser().parse_args(
+                ["close", "--expected-pid", "17", "--expected-latest", "demo"]
+            )
+            self.assertFalse(mcp_cli.close_owned(root, args)["closed"])
+            client = Mock(connection={"pid": 17, "process_start_time": 4.5})
+            client.call.return_value = {"state": "exiting", "pid": 17}
+            records = {"latest_run": {"run_id": "demo"}, "active_runs": [], "unknown_runs": []}
+            with patch.object(mcp_cli, "load_mcpx", return_value=client), \
+                    patch.object(mcp_cli, "checked_runs", return_value=records), \
+                    patch.object(mcp_cli, "is_pid_alive", return_value=False):
+                for pid, stamp in [(18, 4.5), (17, 3.5)]:
+                    receipt.write_text(json.dumps({"pid": pid, "start": stamp}))
+                    self.assertFalse(mcp_cli.close_owned(root, args)["closed"])
+                receipt.write_text(json.dumps({"pid": 17, "start": 4.5}))
+                for key, value in [("active_runs", [1]), ("unknown_runs", [1]),
+                                   ("latest_run", {"run_id": "other"})]:
+                    with patch.dict(records, {key: value}):
+                        self.assertFalse(mcp_cli.close_owned(root, args)["closed"])
+                client.call.assert_not_called()
+                self.assertTrue(mcp_cli.close_owned(root, args)["closed"])
+                client.call.assert_called_once()
+
+    def test_target_permission_gates_online_preflight(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            (Path(tmp) / "logs/mcp").mkdir(parents=True)
+            client = Mock(connection={"pid": 10, "pid_alive": True, "url": "http://localhost"})
+            client.tools.return_value = ["get_run_status"]
+            for ready in (True, False):
+                with patch.object(mcp_cli, "load_mcpx", return_value=client), \
+                        patch.object(mcp_cli, "input_permissions", return_value={"ready": ready}):
+                    rc, out = self._run_cli(["--project", tmp, "preflight", "--check-mcp",
+                                             "--target-exe", "Game.exe"])
+                    self.assertEqual(rc, 0 if ready else 2)
+                    self.assertEqual(json.loads(out)["ready_for_baseline"], ready)
+
+    def test_audit_terminal_error_window(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            d = Path(tmp)
+            (d / "status.json").write_text(json.dumps({
+                "state": "succeeded", "phase": "running", "run_id": d.name,
+            }))
+            (d / "run.log").write_text("12:00:01.012 ERROR private\n12:01:02.345 ERROR private")
+            row = mcp_cli.audit_record(d)
+            self.assertTrue(row["terminal"] and row["succeeded_with_errors"])
+            self.assertEqual(row["last_phase"], "running")
+            self.assertEqual((row["first_error"], row["last_error"]),
+                             ("12:00:01.012", "12:01:02.345"))
+            self.assertNotIn("private", json.dumps(row))
+
     def test_concurrent_start_rejected_by_project_lock(self):
         with tempfile.TemporaryDirectory() as tmp:
             args = mcp_cli.build_parser().parse_args(["start"])

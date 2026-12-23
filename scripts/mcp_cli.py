@@ -66,6 +66,10 @@ def build_parser():
     doctor.add_argument("mode", choices=("online", "start", "desktop"))
 
     preflight = sub.add_parser("preflight", help="检查本地连接、run 与版本基线")
+    preflight.add_argument("--target-exe", help="Windows target process name")
+    close = sub.add_parser("close", help="仅关闭本工具启动且已核对空闲的 MCP")
+    close.add_argument("--expected-pid", type=int, required=True)
+    close.add_argument("--expected-latest", required=True)
     idle = sub.add_parser("assert-idle", help="有活跃或未确认的 run 时返回 2")
     idle.add_argument("--run-id", type=run_identifier, help="额外核对指定 run")
     for command in (preflight, idle):
@@ -801,6 +805,7 @@ def guidance(report, runs, run_id, confirmed):
         "state": state, "next": action, "run_id": run_id, "status": status,
         **({"error": report["mcp_error"]} if "mcp_error" in report else {}),
         "pid": report.get("connection", {}).get("pid"),
+        "process_start_time": report.get("connection", {}).get("process_start_time"),
         "idle": state in ("terminal", "idle"),
         "active_ids": [row["run_id"] for row in active] if verified else [],
         "unverified_ids": [] if verified else [row["run_id"] for row in active],
@@ -873,6 +878,10 @@ def launch_once(root, args, pending):
                 return {**probe, "started": False, "launcher_pid": child.pid}
             if child.poll() is not None or not belongs_to_launcher(pid, child.pid):
                 return startup_failure("instance_changed", pid=pid, launcher_pid=child.pid)
+            stamp = probe.get("process_start_time")
+            if _is_positive_finite(stamp):
+                receipt = pending.with_name(".started.json")
+                receipt.write_text(json.dumps({"pid": pid, "start": stamp}), encoding="ascii")
             pending.unlink()
             return {**probe, "started": True, "launcher_pid": child.pid}
         remaining = deadline - time.monotonic()
@@ -903,6 +912,62 @@ def start_service(root, args):
         except OSError as exc:
             return startup_failure("startup_lock_unavailable", cause=type(exc).__name__)
         return launch_once(root, args, directory / ".startup.pid")
+
+
+def close_owned(root, args):
+    """Exit through the pinned host only after confirming ownership and idle runs."""
+    blocked = {"closed": False, "submitted": False}
+    receipt = root / DEFAULT_ARTIFACT_DIR / ".started.json"
+    if args.artifact_dir != DEFAULT_ARTIFACT_DIR or not receipt.is_file():
+        return {**blocked, "reason": "no_start_receipt"}
+    owner = json.loads(receipt.read_bytes())
+    pid = args.expected_pid
+    with closing(load_mcpx(root)) as client:
+        stamp = client.connection.get("process_start_time")
+        if (not _is_positive_finite(stamp) or client.connection["pid"] != pid
+                or owner != {"pid": pid, "start": stamp}):
+            return {**blocked, "reason": "owner_mismatch"}
+        runs = checked_runs(root, client)
+        latest = runs["latest_run"]
+        if not idle(runs) or args.expected_latest != (latest["run_id"] if latest else "."):
+            return {**blocked, "reason": "busy_or_changed"}
+        result = unwrap_payload(client.call("exit_process", {"reason": "owned session complete"}))
+        if result.get("pid") != pid or result.get("state") != "exiting":
+            return {**blocked, "reason": "exit_unconfirmed"}
+    deadline = time.monotonic() + 15
+    while is_pid_alive(pid):
+        if time.monotonic() >= deadline:
+            return {**blocked, "reason": "exit_timeout"}
+        time.sleep(0.2)
+    return {"pid": pid, "closed": True, "submitted": False}
+
+
+def input_permissions(pid, target):
+    if os.name != "nt":
+        return {"ready": False, "reason": "requires_windows"}
+    try:
+        import psutil
+        import pywintypes
+        import win32api
+        import win32security
+    except ImportError:
+        return {"ready": False, "reason": "requires_psutil_and_pywin32"}
+
+    def elevated(process_id):
+        process = win32api.OpenProcess(0x1000, False, process_id)
+        token = win32security.OpenProcessToken(process, 8)
+        return bool(win32security.GetTokenInformation(token, 20))
+
+    try:
+        matches = [p.pid for p in psutil.process_iter(["name"])
+                   if (p.info["name"] or "").casefold() == target.casefold()]
+        if len(matches) != 1:
+            return {"ready": False, "reason": "target_not_unique", "matches": len(matches)}
+        service, game = elevated(pid), elevated(matches[0])
+    except (psutil.Error, pywintypes.error, OSError):
+        return {"ready": False, "reason": "token_unavailable"}
+    return {"target_pid": matches[0], "target_elevated": game, "service_elevated": service,
+            "ready": service or not game}
 
 
 def log_alerts(path):
@@ -936,9 +1001,15 @@ def audit_record(directory):
     if phase not in ("preparing", "running", "finished", "queued", "stopping"):
         phase = "unknown"
     counts = {}
+    first_error = last_error = None
     try:
         with (directory / "run.log").open("rb") as stream:
             for line in stream:
+                if b" ERROR " in line:
+                    stamp = re.match(rb"^(\d{2}:\d{2}:\d{2}\.\d{3}) ", line)
+                    if stamp:
+                        last_error = stamp[1].decode("ascii")
+                        first_error = first_error or last_error
                 for alert in classify_alerts(line):
                     counts[alert] = counts.get(alert, 0) + 1
                 for level in ("WARNING", "ERROR"):
@@ -960,7 +1031,9 @@ def audit_record(directory):
         action = "inspect_alerts"
     else:
         action = "verify_business_result"
-    row.update(state=state, phase=phase, counts=counts, next=action)
+    row.update(state=state, phase=phase, last_phase=phase, terminal=state in TERMINAL_STATES,
+               counts=counts, next=action, first_error=first_error, last_error=last_error,
+               succeeded_with_errors=state == "succeeded" and bool(counts and counts.get("ERROR")))
     start, end = data.get("created_at"), data.get("finished_at")
     if _is_positive_finite(start) and _is_positive_finite(end) and end >= start:
         row["wall_sec"] = round(end - start, 3)
@@ -1109,6 +1182,12 @@ def inspect_runs(root, args):
         return 0 if confirmed else 2
     conn = report["connection"]
     ready = confirmed and conn["pid_alive"] and conn["url"].startswith("http://")
+    if args.target_exe:
+        permissions = input_permissions(conn["pid"], args.target_exe) if online and ready else {
+            "ready": False, "reason": "online_idle_required",
+        }
+        report["input_permissions"] = permissions
+        ready = ready and permissions["ready"]
     show({**report, "runs": runs, "ready_for_baseline": ready})
     return 2 if online and not ready else 0
 
@@ -1186,6 +1265,10 @@ def main(argv=None):
         parser.error("timeout and interval must be positive, stall-timeout must be nonnegative")
     root = Path(args.project).resolve(strict=True)
     artifact_dir = getattr(args, "artifact_dir", DEFAULT_ARTIFACT_DIR)
+    if args.cmd == "close":
+        result = close_owned(root, args)
+        show(result)
+        return 0 if result["closed"] else 2
     if args.cmd == "audit":
         if len(set(args.ids)) != len(args.ids):
             parser.error("duplicate run ID")

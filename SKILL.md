@@ -82,3 +82,5 @@ description: 在 ok-nte 等 ok-script 项目中协调 ok-use 窗口观察与 MCP
 | 失联、等待超时、停滞、未知 ID 或记录冲突 | 保持只读。先核实实例、提交记录和实际结果。关闭 CLI 会话不会停止已提交的任务 |
 
 不输出或提交连接凭据、账号、完整本机路径、原始日志和截图。探针源码和末尾表达式的结果会保存在本机，避免写入秘密。
+
+Windows 实测预检加 `--target-exe HTGame.exe`（其他项目用实际进程名）。本轮独占实例确认空闲后用 `close --expected-pid PID --expected-latest ID`，详见[输入权限与本轮退出](references/mcp-client.md#输入权限与本轮退出)。
