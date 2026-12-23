@@ -258,6 +258,21 @@ def connection_file(root, artifact_dir=DEFAULT_ARTIFACT_DIR):
     return (Path(root) / override).resolve() if override else directory / "connection.json"
 
 
+def recorded_process_alive(pid, stamp):
+    if not is_pid_alive(pid):
+        return False
+    if not _is_positive_finite(stamp):
+        return True
+    try:
+        import psutil
+    except ImportError:
+        return True
+    try:
+        return psutil.Process(pid).create_time() <= stamp + 1
+    except (psutil.Error, OSError):
+        return True
+
+
 def read_connection_info(root, artifact_dir=DEFAULT_ARTIFACT_DIR):
     """Offline snapshot only. The live server is selected separately."""
     path = connection_file(root, artifact_dir=artifact_dir)
@@ -273,7 +288,7 @@ def read_connection_info(root, artifact_dir=DEFAULT_ARTIFACT_DIR):
     return {
         **info,
         "pid": data["pid"],
-        "pid_alive": is_pid_alive(data["pid"]),
+        "pid_alive": recorded_process_alive(data["pid"], data.get("process_start_time")),
         "url": safe_url(data.get("url")),
     }
 
@@ -935,7 +950,7 @@ def close_owned(root, args):
         if result.get("pid") != pid or result.get("state") != "exiting":
             return {**blocked, "reason": "exit_unconfirmed"}
     deadline = time.monotonic() + 15
-    while is_pid_alive(pid):
+    while recorded_process_alive(pid, stamp):
         if time.monotonic() >= deadline:
             return {**blocked, "reason": "exit_timeout"}
         time.sleep(0.2)

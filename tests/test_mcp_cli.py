@@ -161,6 +161,20 @@ class TestMcpCli(unittest.TestCase):
                 self.assertEqual(json.loads(out)["error"], reason)
                 self.assertNotIn("secret", out)
 
+    def test_pid_reuse_requires_proof_of_later_creation(self):
+        psutil = Mock(Error=RuntimeError)
+        process = psutil.Process.return_value
+        with (
+            patch.dict("sys.modules", {"psutil": psutil}),
+            patch.object(mcp_cli, "is_pid_alive", return_value=True),
+        ):
+            process.create_time.return_value = 300
+            self.assertFalse(mcp_cli.recorded_process_alive(42, 100))
+            for stamp in (None, 0, "100", 300, 301):
+                self.assertTrue(mcp_cli.recorded_process_alive(42, stamp))
+            process.create_time.side_effect = PermissionError()
+            self.assertTrue(mcp_cli.recorded_process_alive(42, 100))
+
     def test_timeout_blocks_another_launch(self):
         child = Mock(pid=42)
         child.poll.return_value = None
