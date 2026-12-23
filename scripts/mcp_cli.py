@@ -1005,9 +1005,20 @@ def classify_alerts(tail):
     return alerts
 
 
-def audit_record(directory):
+def same_source(records):
+    valid = [
+        value.lower() for record in records
+        if isinstance(value := record.get("source_sha256"), str)
+        and re.fullmatch("[0-9a-fA-F]{64}", value)
+    ]
+    if len(set(valid)) > 1:
+        return False
+    return True if len(valid) == len(records) >= 2 else None
+
+
+def audit_record(directory, *, record=None):
     """Classify local evidence only. Never infer online idleness or cleanup."""
-    data = local_record(directory / "status.json")
+    data = local_record(directory / "status.json") if record is None else record
     state = extract_status(data)
     row = {"run_id": directory.name, "state": "unknown", "next": "inspect_records"}
     if state not in ACTIVE_STATES | TERMINAL_STATES:
@@ -1016,22 +1027,28 @@ def audit_record(directory):
     if phase not in ("preparing", "running", "finished", "queued", "stopping"):
         phase = "unknown"
     counts = {}
-    first_error = last_error = None
+    windows = {}
     try:
         with (directory / "run.log").open("rb") as stream:
             for line in stream:
-                if b" ERROR " in line:
-                    stamp = re.match(rb"^(\d{2}:\d{2}:\d{2}\.\d{3}) ", line)
-                    if stamp:
-                        last_error = stamp[1].decode("ascii")
-                        first_error = first_error or last_error
-                for alert in classify_alerts(line):
+                alerts = classify_alerts(line)
+                if b"Native WGC GPU readback stalled" in line:
+                    alerts.append("capture_stall")
+                alerts.extend(level for level in ("WARNING", "ERROR")
+                              if f" {level} ".encode() in line)
+                if not alerts:
+                    continue
+                stamp = re.match(rb"^((?:[01]\d|2[0-3]):[0-5]\d:[0-5]\d\.\d{3}) ", line)
+                for alert in alerts:
                     counts[alert] = counts.get(alert, 0) + 1
-                for level in ("WARNING", "ERROR"):
-                    if f" {level} ".encode() in line:
-                        counts[level] = counts.get(level, 0) + 1
+                    if stamp:
+                        value = stamp[1].decode("ascii")
+                        windows.setdefault(alert, [value, value])[1] = value
     except OSError:
         counts = None
+        windows.clear()
+    row["alert_windows"] = windows
+    first_error, last_error = windows.get("ERROR", (None, None))
     if state in ACTIVE_STATES:
         action = "verify_online"
     elif counts is None:
@@ -1287,10 +1304,13 @@ def main(argv=None):
     if args.cmd == "audit":
         if len(set(args.ids)) != len(args.ids):
             parser.error("duplicate run ID")
-        rows = [audit_record(root / artifact_dir / rid) for rid in args.ids]
+        directories = [root / artifact_dir / rid for rid in args.ids]
+        records = [local_record(d / "status.json") for d in directories]
+        rows = [audit_record(d, record=r) for d, r in zip(directories, records)]
         inspect = [row["run_id"] for row in rows if row["next"] != "verify_business_result"]
         show({
             "scope": "local", "submitted": False, "runs": rows, "inspect_ids": inspect,
+            "same_source": same_source(records),
             "pending": ["verify_business_result", "verify_online_idle", "verify_restoration"],
         })
         return 2 if inspect else 0

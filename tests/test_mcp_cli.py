@@ -64,6 +64,36 @@ class TestMcpCli(unittest.TestCase):
                     self.assertEqual(rc, 0 if ready else 2)
                     self.assertEqual(json.loads(out)["ready_for_baseline"], ready)
 
+    def test_audit_distinguishes_script_evidence_and_capture_stalls(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "logs/mcp"
+            for name in ("one", "two", "three", "unknown"):
+                d = root / name
+                d.mkdir(parents=True)
+                digest = {"one": "a", "two": "A", "three": "b"}.get(name)
+                (d / "status.json").write_text(json.dumps({
+                    "state": "succeeded", "run_id": name,
+                    "source_sha256": digest * 64 if digest else "private",
+                }))
+                (d / "run.log").write_text(
+                    "23:59:59.000 WARNING Native WGC GPU readback stalled for 60 ms private\n"
+                    "00:00:00.050 WARNING Native WGC GPU readback stalled for 10 ms\n"
+                )
+            for names, same in [(("one", "two"), True), (("one", "three"), False),
+                                (("one", "unknown"), None), (("one",), None),
+                                (("one", "three", "unknown"), False)]:
+                rc, out = self._run_cli(["--project", tmp, "audit", *names])
+                self.assertEqual(rc, 2)
+                self.assertNotIn("private", out)
+                self.assertNotIn("a" * 64, out)
+                data = json.loads(out)
+                self.assertIs(data["same_source"], same)
+                row = data["runs"][0]
+                self.assertEqual(row["state"], "succeeded")
+                self.assertEqual(row["counts"]["capture_stall"], 2)
+                self.assertEqual(row["alert_windows"]["capture_stall"],
+                                 ["23:59:59.000", "00:00:00.050"])
+
     def test_audit_terminal_error_window(self):
         with tempfile.TemporaryDirectory() as tmp:
             d = Path(tmp)
