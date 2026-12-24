@@ -94,6 +94,37 @@ class TestMcpCli(unittest.TestCase):
                 self.assertEqual(row["alert_windows"]["capture_stall"],
                                  ["23:59:59.000", "00:00:00.050"])
 
+    def test_recover_and_audit_expose_only_action_evidence(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.object(mcp_cli, "load_mcpx") as connect:
+            d = Path(tmp, "logs/mcp", "attempt")
+            d.mkdir(parents=True)
+            log = d / "run.log"
+            args = ["--project", tmp]
+            for state in ("failed", "cancelled", "running", "succeeded"):
+                (d / "status.json").write_text(json.dumps(dict(run_id=d.name, state=state)))
+                log.write_text(
+                    "10:00:00.123 INFO Task:REAL12 supply button=790 reserved=private\n"
+                    "10:00:01.045 INFO Task:REAL12 after action=private\n"
+                    "10:00:02.100 INFO Task:REAL12 supply button=860 reserved=private\n"
+                    "10:00:03.300 INFO Task:REAL12 X sent=False\n"
+                    "10:00:04.555 INFO Task:REAL12 X sent=True\n"
+                )
+                _, raw = self._run_cli(args + ["recover", "--run-id", d.name])
+                report = json.loads(raw)
+                evidence = report["action_evidence"]
+                self.assertEqual(evidence, {"requested": 2, "observed": 1, "key_sent": 1})
+                self.assertEqual(report["next"], "verify_online" if state == "running"
+                                 else "verify_effects")
+                self.assertNotIn("private", raw)
+                row = json.loads(self._run_cli(args + ["audit", d.name])[1])["runs"][0]
+                self.assertEqual(row["action_evidence"], evidence)
+                self.assertFalse(report["submitted"])
+            log.write_text("10:00:04.555 INFO Task:MCP_EFFECT=requested\n")
+            self.assertEqual(mcp_cli.audit_record(d)["action_evidence"], {"requested": 1})
+            log.unlink()
+            self.assertIsNone(mcp_cli.audit_record(d)["action_evidence"])
+            connect.assert_not_called()
+
     def test_audit_terminal_error_window(self):
         with tempfile.TemporaryDirectory() as tmp:
             d = Path(tmp)

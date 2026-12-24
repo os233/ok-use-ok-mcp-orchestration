@@ -1016,6 +1016,19 @@ def same_source(records):
     return True if len(valid) == len(records) >= 2 else None
 
 
+ACTION_MARKER = re.compile(
+    rb"^\d\d:\d\d:\d\d\.\d{3} INFO Task:(?:MCP_EFFECT=(requested|observed|key_sent)\s*$"
+    rb"|(?:REAL\d+|TERMINAL) (?:(?P<requested>supply button=\d+ reserved=)"
+    rb"|(?P<observed>after action=)|(?P<key_sent>X sent=True)\s*$))"
+)
+
+
+def action_marker(line):
+    match = ACTION_MARKER.match(line)
+    if match:
+        return match.lastgroup or match[1].decode("ascii")
+
+
 def audit_record(directory, *, record=None):
     """Classify local evidence only. Never infer online idleness or cleanup."""
     data = local_record(directory / "status.json") if record is None else record
@@ -1028,9 +1041,12 @@ def audit_record(directory, *, record=None):
         phase = "unknown"
     counts = {}
     windows = {}
+    effects = {}
     try:
         with (directory / "run.log").open("rb") as stream:
             for line in stream:
+                if event := action_marker(line):
+                    effects[event] = effects.get(event, 0) + 1
                 alerts = classify_alerts(line)
                 if b"Native WGC GPU readback stalled" in line:
                     alerts.append("capture_stall")
@@ -1047,6 +1063,7 @@ def audit_record(directory, *, record=None):
     except OSError:
         counts = None
         windows.clear()
+    row["action_evidence"] = effects if counts is not None else None
     row["alert_windows"] = windows
     first_error, last_error = windows.get("ERROR", (None, None))
     if state in ACTIVE_STATES:
@@ -1057,6 +1074,8 @@ def audit_record(directory, *, record=None):
         action = "verify_input_permissions"
     elif state == "failed" and phase == "preparing" and "capture_unsupported" in counts:
         action = "verify_preparing_and_idle"
+    elif effects:
+        action = "verify_effects"
     elif state != "succeeded":
         action = "inspect_failure"
     elif counts:
@@ -1072,8 +1091,9 @@ def audit_record(directory, *, record=None):
     return row
 
 
-def recovery_record(directory):
-    data = local_record(directory / "status.json")
+def recovery_record(directory, *, data=None):
+    if data is None:
+        data = local_record(directory / "status.json")
     state = extract_status(data)
     if state not in ACTIVE_STATES | TERMINAL_STATES:
         return None
@@ -1093,7 +1113,9 @@ def recover_local(directory, args):
         "scope": "local", "submitted": False, "run_id": args.run_id, "next": "inspect_records",
     }
     if args.run_id:
-        record = recovery_record(directory / args.run_id)
+        target = directory / args.run_id
+        data = local_record(target / "status.json")
+        record = recovery_record(target, data=data)
         if not record:
             return result, 2
         state = record["state"]
@@ -1101,6 +1123,10 @@ def recover_local(directory, args):
             result["next"] = "verify_online"
         else:
             result["next"] = "review_result" if state == "succeeded" else "inspect_failure"
+        audit = audit_record(target, record=data)
+        result["action_evidence"] = audit["action_evidence"]
+        if audit["action_evidence"] and state in TERMINAL_STATES:
+            result["next"] = "verify_effects"
         return {**result, "record": record}, 0
 
     anchor = recovery_record(directory / args.after)

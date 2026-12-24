@@ -11,6 +11,8 @@ description: 在 ok-nte 等 ok-script 项目中协调 ok-use 窗口观察与 MCP
 
 “上次为什么失败”“比较几轮执行”“暂停实机，复盘一下”先按 ID 执行 `mcp_cli.py --project . audit ID1 ID2`。多轮先核对 `same_source`，再根据 `alert_windows` 对齐告警和业务阶段。相同脚本不能证明插件与配置一致。结果只来自本机文件，无需在线服务。没有回执时先用 recover 找候选并核对归属。需要文档再用 retro-init。按[失败分类与复盘](references/retro.md)区分执行器、业务结果和清理证据。站点、战斗、倒计时等业务比较交给对应项目技能，不能用 MCP 总时间代替战斗时间。
 
+涉及消费、装备或奖励中断时，按原 ID 查 `recover` 的 `action_evidence`。出现 `verify_effects` 先核对操作前后余额、归属和保存记录，确认已生效的步骤只复用。失败不代表没有扣费，缺少标记也不能证明没操作。详见[中断前的操作证据](references/retro.md#中断前的操作证据)。
+
 若用户要求由 CodeBuddy 实跑，父代理保留对照 ID、临时配置备份和服务归属，执行者只获已预检的单次提交命令。父代理收回 ID 后负责续查、复盘和清理。不要把“和上次比”解释成重跑基线。
 
 ### 委派前的最后核验
