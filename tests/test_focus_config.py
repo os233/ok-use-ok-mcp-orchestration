@@ -21,6 +21,32 @@ focus = cli._sibling("mcp_focus")
 guard = cli.config_guard
 
 
+class LauncherGuardTests(unittest.TestCase):
+    def test_restore_on_timeout_and_never_disable_visible_window(self):
+        with patch.dict(sys.modules, mcp_cli=cli):
+            launcher = cli._sibling("nte_launcher")
+        gui = Mock()
+        gui.IsWindowVisible.return_value = False
+        gui.IsWindowEnabled.return_value = True
+
+        def enable(hwnd, enabled):
+            gui.IsWindowEnabled.return_value = enabled
+
+        def timeout():
+            self.assertFalse(gui.IsWindowEnabled(1))
+            raise TimeoutError("client")
+
+        gui.EnableWindow.side_effect = enable
+        with self.assertRaises(TimeoutError):
+            launcher.protect(gui, 1, lambda: True, timeout)
+        self.assertTrue(gui.IsWindowEnabled(1))
+        gui.EnableWindow.reset_mock()
+        gui.IsWindowVisible.return_value = True
+        with self.assertRaises(RuntimeError):
+            launcher.protect(gui, 1, lambda: True, timeout)
+        gui.EnableWindow.assert_not_called()
+
+
 def save(path, data):
     path.write_text(json.dumps(data), encoding="utf-8")
 
@@ -301,6 +327,29 @@ class TestConfig(LocalCase):
         self.assertEqual((rc, data["error"]), (2, "config_owner_changed"))
         self.assertEqual(json.loads(self.device.read_bytes()), self.temp)
         self.assertEqual(next(self.logs.glob(".config-*/devices.json")).read_bytes(), self.original)
+
+    def test_cold_window_restore_only_matches_pinned_capture(self):
+        original = {"preferred": "pc_10", "selected_hwnd": 10,
+                    "selected_exe": ["HTGame.exe"], "other": 1}
+        captured = {**original, "preferred": "pc_20", "selected_hwnd": 20}
+        for hwnd, edit, expected in (
+            (20, {}, "restored"),
+            (None, {}, "conflict"),
+            (21, {}, "conflict"),
+            (20, {"preferred": "pc_10"}, "conflict"),
+            (20, {"other": True}, "conflict"),
+        ):
+            with self.subTest(hwnd=hwnd, edit=edit):
+                save(self.device, original)
+                previous = self.device.read_bytes()
+                state = guard.snapshot(self.root, self.logs)
+                save(self.device, {**original, "selected_exe": ""})
+                with patch.object(guard, "game_window", return_value=hwnd):
+                    guard.seal(self.root, self.logs, state, target_pid=42)
+                current = json.dumps({**captured, **edit}, indent=4).replace("\n", "\r\n").encode()
+                self.device.write_bytes(current)
+                self.assertEqual(guard.restore(self.root, self.logs, state)["devices.json"], expected)
+                self.assertEqual(self.device.read_bytes(), previous if not edit and hwnd == 20 else current)
 
     def test_last_moment_edit_prevents_replace(self):
         self.start()

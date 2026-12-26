@@ -50,6 +50,41 @@ def snapshot(root, directory):
     return {"folder": folder.name, "files": files}
 
 
+def game_window(pid):
+    """Only pin the unique visible client of the verified HTGame process."""
+    if not pid or os.name != "nt":
+        return None
+    import pywintypes
+    import win32gui
+    import win32process
+
+    matches = []
+
+    def inspect(hwnd, _):
+        try:
+            if (win32process.GetWindowThreadProcessId(hwnd)[1] == pid
+                    and win32gui.GetClassName(hwnd) == "UnrealWindow"
+                    and win32gui.IsWindowVisible(hwnd)):
+                matches.append(hwnd)
+        except pywintypes.error:
+            return
+
+    win32gui.EnumWindows(inspect, None)
+    return matches[0] if len(matches) == 1 else None
+
+
+def capture_version(original, hwnd):
+    """Predict the device manager's exact Windows serialization before capture."""
+    before = json.loads(original)
+    old = before.get("selected_hwnd")
+    if (type(hwnd) is not int or hwnd <= 0 or type(old) is not int or old <= 0 or old == hwnd
+            or before.get("preferred") != f"pc_{old}"
+            or before.get("selected_exe") != ["HTGame.exe"]):
+        return None
+    desired = {**before, "selected_hwnd": hwnd, "preferred": f"pc_{hwnd}"}
+    return json.dumps(desired, ensure_ascii=False, indent=4).replace("\n", "\r\n").encode()
+
+
 def expected(name, original, current):
     """Only the two observed initialization changes are eligible for rollback."""
     before = json.loads(original)
@@ -66,13 +101,20 @@ def expected(name, original, current):
     return json.dumps(wanted, sort_keys=True) == json.dumps(after, sort_keys=True)
 
 
-def seal(root, directory, guard):
+def seal(root, directory, guard, *, target_pid=None):
     """Pin the startup bytes. Later edits, even to other keys, invalidate restoration."""
     for name, entry in guard["files"].items():
         path = root / "configs" / name
         original = plain_file(directory / guard["folder"] / name)
         current = plain_file(path)
-        if digest(original) == entry["before"] and expected(name, original, current):
+        if digest(original) != entry["before"]:
+            continue
+        if name == "devices.json" and target_pid:
+            hwnd = game_window(target_pid)
+            capture = capture_version(original, hwnd)
+            if capture and (current in (original, capture) or expected(name, original, current)):
+                entry["capture_hwnd"] = hwnd
+        if expected(name, original, current):
             entry["temporary"] = digest(current)
 
 
@@ -83,7 +125,10 @@ def restore_one(path, backup, entry):
         return "invalid_backup"
     if original == current:
         return "unchanged"
-    if digest(current) != entry.get("temporary") or not expected(path.name, original, current):
+    captured = (path.name == "devices.json"
+                and current == capture_version(original, entry.get("capture_hwnd")))
+    if not captured and (digest(current) != entry.get("temporary")
+                         or not expected(path.name, original, current)):
         return "conflict"
     stream = tempfile.NamedTemporaryFile(dir=path.parent, delete=False)
     tmp = Path(stream.name)

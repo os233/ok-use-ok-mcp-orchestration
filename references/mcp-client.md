@@ -140,16 +140,30 @@ Windows 的 `start` 在启动回执中保存启动进程的提升状态。关闭
 - `matching_launcher_unavailable`、`config_backup_inaccessible` 或权限核对失败时，尚未发退出请求。先确认执行环境和备份可读性。普通服务由高权限入口请求关闭会返回 `use_standard_launcher`，用原来的普通环境重新核对。
 - `closed=null` 或 `close_unconfirmed` 表示未能确认接收进程的结果。只查 `guide`、原 PID、运行记录和配置内容，不自动重发。回执或任务已变时重新确认归属。
 
+## 官方启动器后台点击
+
+仅适用于获准冷启动的 Windows 国服。用项目虚拟环境运行 `doctor start` 和 `guide`。先确认没有其他任务占用。游戏已开时复用，冷启动需获准并确认无未结算挑战，正常关闭后等旧进程退出。用 ok-use 的 `get_status` 确认执行进程 PID 和权限。不要直接启动游戏本体。
+
+1. 找到配置指向的官方 NTEGame.exe。已在托盘时核实该进程的启动器主窗口，用 `window_action(action="show_noactivate")` 恢复。没有进程才启动配置指定的官方启动器。检查窗口归属、版本和按钮。需要更新、人工登录或 UAC 时暂停，不代填凭据。
+2. 在项目根目录用权限匹配的项目解释器异步执行下方脚本。游戏需提升时使用已授权的高权限 ok-use 的 `run_command`，超时留足 270 秒。参数依次取实际脚本、启动器窗口句柄、ok-use 服务 PID、一个不存在的本地记录目录。脚本只在权限匹配时临时禁用本轮游戏尚未显示的窗口，显示后约 8 秒在 finally 中恢复。不要中途终止脚本。
+
+```powershell
+.\.venv\Scripts\python.exe -B $launcherScript --launcher-hwnd $launcherHwnd --ok-use-pid $desktopPid --output $newFolder
+```
+
+3. `$launcherScript` 为编排技能的 `scripts/nte_launcher.py`。看到本轮 `ready.json` 后复核没有 HTGame.exe，90 秒内在最新启动器截图定位「开始游戏」。用 ok-use 的 `click(window=启动器句柄, mode="background", x=按钮中心横坐标, y=按钮中心纵坐标)` 点击一次。控件 invoke 成功不能证明已启动。核对启动器收起、唯一新游戏进程、`result.json` 的 PID、窗口句柄以及 `restored=true` 和 `background=true`。超时先查进程和窗口，不重复点击。脚本的后台字段是结束时状态，判断瞬时切换另做事件监测。
+4. 核对新游戏窗口仍在后台且已启用。确认 ok-use 的输入权限仍匹配。等待加载结束、登录控件完整出现，用新游戏窗口的截图定位「进入游戏」，以同样的后台方式点击一次。确认画面转入加载和队伍 HUD。停在登录页先查启动器与登录状态，不切前台。移交控制权前核实目标 PID，随后按原流程预检、启动和预热 MCP。
+
 ## 配置恢复
 
 只有使用默认 `src.config:config` 启动新 ok-nte 服务时，CLI 才在启动锁内、创建进程前备份已有的 `configs/devices.json` 和 `configs/TracklessRealmTask.json`。它通过 `src/interaction/NTEInteraction.py` 识别项目。`--check-only`、复用已有服务、只读命令不会创建备份。其他文件和自定义配置入口仍需按本轮授权单独处理。
 
 备份仅保存在本机 `logs/mcp/.config-*` 目录。启动回执 `.started.json` 记录备份目录、文件指纹和服务归属，不打印配置正文。备份可能含本机路径，禁止上传。服务首次就绪时只认两种变化。
 
-- 设备配置只有 `selected_exe` 从单元素列表 `["HTGame.exe"]` 变为空字符串。
+- 设备配置允许 `selected_exe` 从单元素列表 `["HTGame.exe"]` 变为空字符串。冷启动后首次截图还可能把 `selected_hwnd` 与 `preferred` 同步改为新窗口及对应的 `pc_句柄`。只接受就绪时核实的目标 PID 下唯一可见游戏窗口，并按原配置推算整份文件的预期字节。切到别的窗口、字段不配对或额外编辑均保留冲突。
 - 轨外之境只补齐缺失的已知默认项，已有选项保持原值。默认项包括中行线队伍 3、三路补给保持现状、羽毛预算 0、沿用关闭和补打 1 次。
 
-用原来的 `close --expected-pid PID --expected-latest ID` 收尾。CLI 核对进程身份和空闲状态，等本轮进程退出后再复查归属、备份和当前文件。仅在当前内容与就绪时确认的临时版本逐字节相同时恢复原文件。恢复后读回验证，清除已恢复或未改变的备份。缺失文件不自动重建，新建文件不删除。
+用原来的 `close --expected-pid PID --expected-latest ID` 收尾。CLI 核对进程身份和空闲状态，等本轮进程退出后再复查归属、备份和当前文件。仅在当前内容与就绪时确认的临时版本或预期的首次截图版本逐字节相同时恢复原文件。恢复后读回验证，清除已恢复或未改变的备份。缺失文件不自动重建，新建文件不删除。
 
 出现 `config_review_required` 或 `config_owner_changed` 时，即使 `closed=true` 也会退出 2。先查 `configs` 各项和本轮备份，保留冲突文件，不重复关闭或强行覆盖。启动超时、进程意外退出、回执缺失、首次就绪后才出现的变化都不能单凭文件名认定归属。先用 `guide` 核对现场，再按中断流程复查。不要在退出期间同时用 GUI 编辑配置。
 

@@ -975,7 +975,10 @@ def launch_once(root, args, pending):
                 if guard:
                     owner["config_guard"] = guard
                     try:
-                        config_guard.seal(root, pending.parent, guard)
+                        config_guard.seal(
+                            root, pending.parent, guard,
+                            target_pid=plan.get("target_pid") if target == "HTGame.exe" else None,
+                        )
                     except (OSError, ValueError):
                         probe = dict(probe, error="config_checkpoint_failed", next="verify_config")
                     probe = {**probe, "protected_configs": list(guard["files"])}
