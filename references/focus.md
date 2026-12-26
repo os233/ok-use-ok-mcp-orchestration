@@ -36,7 +36,19 @@ def run(self):
 ## 解释结果
 
 - `activations` 是激活请求数。只有宿主明确返回成功才计入 `posted`，其余分为失败和未知。激活请求和前台事件各自计数，时间接近不能证明因果。相对时间从监测开始计，受系统时钟分辨率影响。
-- `game_foreground_rate` 用出现过游戏前台事件或采样命中的轮数除以有效轮数。`event_only` 表示有事件但采样没有命中，不能推断具体持续时间或人是否可感。`other_events` 排除游戏和原前台窗口。不要把其他应用切窗算成游戏抢焦点。
+- 每行 `foreground_evidence` 记录下表中的一种情况。`total.foreground_evidence` 和 `complete_typing.foreground_evidence` 分别统计各类轮数。`game_foreground_rate` 是观察到游戏在前台的轮数除以有证据的轮数，分母排除 `unknown`。无有效轮次时为 null。旧字段 `event_only` 继续表示仅有切换事件。
+- `other_events` 排除游戏和原前台窗口。不要把其他应用切窗算成游戏抢焦点。
+
+| 证据 | 可报告的观察 |
+| --- | --- |
+| `event_and_sample` | 有游戏前台事件，采样也观察到游戏在前台 |
+| `event_only` | 有游戏前台事件，采样没有命中。持续时间未知 |
+| `sample_only` | 采样观察到游戏在前台，未记录到游戏前台事件。切换时刻与原因未知 |
+| `none` | 有采样，监测期间两类证据均未命中 |
+| `unknown` | 没有采样也没有游戏前台事件，`game_foreground` 为 null |
+
+### 打字验证
+
 - `total` 汇总全部有效轮次。`success_seconds` 只对耗时已知的成功样本计算中位数和范围。`complete_typing` 单列打字覆盖完整的轮次，即使字数不匹配也保留。另报中断轮次、保护性跳过和实际缺字，分母为零时概率未知。
 - 仅在明确授权后用独立测试输入框做前台连续打字，先做无任务基线。每次发键前确认测试框及编辑控件仍有焦点，无修饰键或鼠标按下。失焦时停止发键，不追发或强行夺回前台。记录发出、收到、跳过、失焦和最终文本是否一致，禁止保存实际输入文本。对照前须先核实原任务已结束。
 - 没有打字数据时 `typing_complete` 为 null，不能报告零丢键。单独的打字测试程序可在同一轮 `focus/` 下提供 `result.json` 和 `timing.json`。前者给出 sent、chars、down、up、exact、wrong、job、skipped、focus_skips，job 是等待该任务的命令退出码。后者给出 sent、received 两组 [系统毫秒, 相对秒] 和 events 中的 [事件名, 系统毫秒]。事件名包括 submit、job_return 和可选的 killfocus。按发送时间划定任务区间，按整轮字符顺序核对，避免边界处误算。

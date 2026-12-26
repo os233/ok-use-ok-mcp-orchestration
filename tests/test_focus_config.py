@@ -245,6 +245,35 @@ class TestFocus(LocalCase):
         self.assertEqual(report["total"]["event_only_rounds"], 0)
         self.assertEqual(report["rows"][0]["post_unknown"], 1)
         self.assertEqual(report["total"]["posted"], 0)
+        self.assertEqual(report["rows"][0]["foreground_evidence"], "sample_only")
+        self.assertEqual(report["total"]["foreground_evidence"]["sample_only"], 1)
+
+    def test_focus_sources_are_disjoint_and_unknown_is_not_background(self):
+        for name, event, samples, hits in (
+            ("both", True, 5, 2), ("events", True, 5, 0), ("samples", False, 5, 1),
+            ("neither", False, 5, 0), ("empty", False, 0, 0),
+        ):
+            folder = self.round(name, game=event)
+            stats = json.loads((folder / "stats.json").read_bytes())
+            stats["plugin"]["focus"].update(samples=samples, game_samples=hits)
+            save(folder / "stats.json", stats)
+        report = focus.report(self.root)
+        rows = {row["run_id"]: row for row in report["rows"]}
+        self.assertIsNone(rows["empty"]["game_foreground"])
+        self.assertEqual(rows["neither"]["foreground_evidence"], "none")
+        self.assertEqual(rows["both"]["foreground_evidence"], "event_and_sample")
+        self.assertEqual(report["total"]["game_foreground_rate"], 3 / 4)
+        self.assertEqual(report["total"]["foreground_evidence"], {
+            "event_and_sample": 1, "event_only": 1, "sample_only": 1, "none": 1, "unknown": 1,
+        })
+
+    def test_invalid_sample_counters_are_not_foreground_evidence(self):
+        folder = self.round()
+        data = json.loads((folder / "stats.json").read_bytes())
+        for count in (True, 1.5, 6, -1):
+            data["plugin"]["focus"]["game_samples"] = count
+            save(folder / "stats.json", data)
+            self.assertEqual(focus.report(folder)["invalid"], [1])
 
     def test_monitor_delegates_and_unwinds_on_exception(self):
         d = self.logs / "abc"
@@ -415,6 +444,30 @@ class TestConfig(LocalCase):
         self.assertEqual(self.device.read_bytes(), self.original)
         self.assertEqual(self.trackless.read_bytes(), b'{"team":3}')
         self.assertFalse(list(self.logs.glob(".config-*")))
+
+    def test_trackless_startup_defaults_with_bound_presets(self):
+        name = self.trackless.name
+        before = {f"预设队伍{i}战斗轴": f"team{i}" for i in (2, 3, 4)}
+        before["中行线预设队伍"] = 5
+        after = {**guard.DEFAULTS, **before,
+                 **{f"预设队伍{i}战斗轴": "未绑定" for i in (1, 5, 6)}}
+        save(self.trackless, before)
+        original = self.trackless.read_bytes()
+        for edits in ({"预设队伍1战斗轴": "changed"}, {"预设队伍2战斗轴": "未绑定"},
+                      {"终点站羽毛预算": False}, {"预设队伍7战斗轴": "未绑定"}):
+            self.assertFalse(guard.expected(name, original, json.dumps({**after, **edits})))
+        self.assertFalse(guard.expected(name, original, json.dumps(
+            {k: v for k, v in after.items() if k != "预设队伍6战斗轴"})))
+        for late in (False, True):
+            state = guard.snapshot(self.root, self.logs)
+            save(self.trackless, after)
+            guard.seal(self.root, self.logs, state)
+            if late:
+                save(self.trackless, {**after, "预设队伍6战斗轴": "custom"})
+            current = self.trackless.read_bytes()
+            result = guard.restore(self.root, self.logs, state)
+            self.assertEqual(result[name], "conflict" if late else "restored")
+            self.assertEqual(self.trackless.read_bytes(), current if late else original)
 
     def test_user_edit_kept_even_if_other_config_safe(self):
         self.start()

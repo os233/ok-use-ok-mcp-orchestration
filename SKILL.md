@@ -15,6 +15,8 @@ description: 在 ok-nte 等 ok-script 项目中协调 ok-use 窗口观察与 MCP
 
 默认配置启动 ok-nte 时，`start` 会自动保护已有的设备与轨外之境配置。核对 `protected_configs`。用项目虚拟环境执行一次原有 `close` 命令，普通入口会通过已授权的 ok-use 匹配本轮高权限启动进程。核对 `closed`、`launcher_elevated`、`closer_elevated`、`configs` 和退出码。回执不明先查 `guide`，不重发关闭，不降低备份访问限制。详见[收尾权限](references/mcp-client.md#收尾权限)和[配置恢复](references/mcp-client.md#配置恢复)。
 
+复盘时看每轮 `foreground_evidence` 及汇总 `total.foreground_evidence`。只采样命中时报告观察到游戏在前台，有系统事件时才能报告记录到切换。两者都不能证明是脚本导致了切换。没有有效观测时报告未知。关闭服务只验证受保护的本机文件，游戏内编队等业务状态由对应项目另行复核。
+
 ## 一句话复盘
 
 “上次为什么失败”“比较几轮执行”“暂停实机，复盘一下”先按 ID 执行 `mcp_cli.py --project . audit ID1 ID2`。多轮先核对 `same_source`，再根据 `alert_windows` 对齐告警和业务阶段。相同脚本不能证明插件与配置一致。结果只来自本机文件，无需在线服务。没有回执时先用 recover 找候选并核对归属。需要文档再用 retro-init。按[失败分类与复盘](references/retro.md)区分执行器、业务结果和清理证据。站点、战斗、倒计时等业务比较交给对应项目技能，不能用 MCP 总时间代替战斗时间。

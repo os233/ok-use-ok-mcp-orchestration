@@ -14,6 +14,7 @@ DEFAULTS = {
     "下行线补给": "保持现状", "终点站羽毛预算": 0, "终点站沿用已有编队": False,
     "终点站每路补打次数": 1,
 }
+ROTATION_DEFAULTS = {f"预设队伍{i}战斗轴": "未绑定" for i in range(1, 7)}
 
 
 def digest(data):
@@ -93,10 +94,14 @@ def expected(name, original, current):
         if before.get("selected_exe") != ["HTGame.exe"]:
             return False
         wanted = {**before, "selected_exe": ""}
-    else:
-        wanted = {**DEFAULTS, **before}
-        if wanted == before:
+    elif name == "TracklessRealmTask.json":
+        if not isinstance(after, dict) or not (after.keys() - before.keys()):
             return False
+        wanted = {**DEFAULTS, **before}
+        if (after.keys() - before.keys()) & ROTATION_DEFAULTS.keys():
+            wanted = {**ROTATION_DEFAULTS, **wanted}
+    else:
+        return False
     # Preserve type distinctions such as 0 vs False and 1 vs 1.0.
     return json.dumps(wanted, sort_keys=True) == json.dumps(after, sort_keys=True)
 

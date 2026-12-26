@@ -142,6 +142,14 @@ def _timing(folder, start, end):
                 max_gap_ms=round(max(gaps), 2) if gaps else None)
 
 
+def _foreground_evidence(events, hits, samples):
+    if events:
+        return "event_and_sample" if hits else "event_only"
+    if hits:
+        return "sample_only"
+    return "none" if samples else "unknown"
+
+
 def _round(folder):
     if (folder / "stats.json").is_file():
         stats = _read(folder / "stats.json")
@@ -185,7 +193,9 @@ def _round(folder):
             or events[-1]["kind"] != "end" or events[0]["game"] is not False):
         raise ValueError("incomplete observation")
     start, end = events[0]["ms"], events[-1]["ms"]
-    if end < start or not 0 <= metrics["game_samples"] <= metrics["samples"]:
+    if (end < start or type(metrics["samples"]) is not int
+            or type(metrics["game_samples"]) is not int
+            or not 0 <= metrics["game_samples"] <= metrics["samples"]):
         raise ValueError("invalid time range")
     switches = [e for e in events if e["kind"] == "foreground"]
     if any(type(e["game"]) is not bool for e in switches):
@@ -199,16 +209,17 @@ def _round(folder):
     times = [p["ms"] - start for p in posts]
     if any(not 0 <= t <= end - start for t in times):
         raise ValueError("post outside observation")
+    evidence = _foreground_evidence(game_events, metrics["game_samples"], metrics["samples"])
     row = dict(run_id=run_id, status=state, elapsed_s=elapsed, returned=returned,
                activation_ms="|".join(map(str, times)), activations=len(posts),
                posted=sum(p["success"] is True for p in posts),
                post_unknown=sum(p["success"] is None for p in posts),
                post_failed=sum(p["success"] is False for p in posts),
                samples=metrics["samples"],
-               event_only=bool(game_events and not metrics["game_samples"]),
+               foreground_evidence=evidence, event_only=evidence == "event_only",
                game_events=game_events, game_ms="|".join(map(str, game_times)),
                game_samples=metrics["game_samples"],
-               game_foreground=bool(game_events or metrics["game_samples"]),
+               game_foreground=None if evidence == "unknown" else evidence != "none",
                other_events=other, typing_complete=None)
     if (folder / "result.json").exists() or (folder / "timing.json").exists():
         row.update(_timing(folder, start, end))
@@ -219,7 +230,12 @@ def _summary(rows):
     times = [r["elapsed_s"] for r in rows if r["status"] == "succeeded"
              and r["elapsed_s"] is not None]
     success = sum(r["status"] == "succeeded" for r in rows)
-    foreground = sum(r["game_foreground"] for r in rows)
+    evidence = {kind: 0 for kind in ("event_and_sample", "event_only", "sample_only",
+                                     "none", "unknown")}
+    for row in rows:
+        evidence[row["foreground_evidence"]] += 1
+    observed = len(rows) - evidence["unknown"]
+    foreground = observed - evidence["none"]
     return dict(rounds=len(rows), succeeded=success,
                 success_rate=success / len(rows) if rows else None,
                 return_observed=sum(r["returned"] is not None for r in rows),
@@ -227,8 +243,9 @@ def _summary(rows):
                 activations=sum(r["activations"] for r in rows),
                 posted=sum(r["posted"] for r in rows),
                 game_foreground_rounds=foreground,
-                game_foreground_rate=foreground / len(rows) if rows else None,
-                event_only_rounds=sum(r["event_only"] for r in rows),
+                game_foreground_rate=foreground / observed if observed else None,
+                foreground_evidence=evidence,
+                event_only_rounds=evidence["event_only"],
                 other_window_rounds=sum(bool(r["other_events"]) for r in rows),
                 success_seconds=dict(median=statistics.median(times), low=min(times),
                                      high=max(times)) if times else None)
