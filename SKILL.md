@@ -9,6 +9,12 @@ description: 在 ok-nte 等 ok-script 项目中协调 ok-use 窗口观察与 MCP
 
 **Windows 后台实测前先查输入权限。** 游戏启动后、首次交互前，用 `preflight --check-mcp --target-exe HTGame.exe`（其他游戏换实际进程名）核对发键的 MCP 服务与目标窗口。只有退出码为 0、`input_permissions.ready=true` 且 `target_pid` 与窗口所属 PID 一致才能继续。服务或游戏重启、切换输入工具后重新核对。截图成功和服务空闲均不能证明可以发键。失败时保持只读，不试按、不自动提权、不切前台。
 
+## 后台焦点、输入和配置
+
+涉及抢焦点、失焦、丢键或多轮统计时，按[焦点监测与离线回放](references/focus.md)操作。先找已有证据，运行 `focus-report 记录目录 --csv 新文件.csv`。新实测用技能的 `monitor` 包住临时任务入口，保留原激活逻辑和缓存。分别报告消息投递、游戏前台事件、其他窗口切换、输入框失焦和字符校验。前台打字需要单独授权，默认只观察。不要为补样本自动重投。
+
+默认配置启动 ok-nte 时，`start` 会自动保护已有的设备与轨外之境配置。核对 `protected_configs`，关闭自建服务后检查 `configs` 和退出码。有冲突保留用户文件和备份，详见[配置恢复](references/mcp-client.md#配置恢复)。
+
 ## 一句话复盘
 
 “上次为什么失败”“比较几轮执行”“暂停实机，复盘一下”先按 ID 执行 `mcp_cli.py --project . audit ID1 ID2`。多轮先核对 `same_source`，再根据 `alert_windows` 对齐告警和业务阶段。相同脚本不能证明插件与配置一致。结果只来自本机文件，无需在线服务。没有回执时先用 recover 找候选并核对归属。需要文档再用 retro-init。按[失败分类与复盘](references/retro.md)区分执行器、业务结果和清理证据。站点、战斗、倒计时等业务比较交给对应项目技能，不能用 MCP 总时间代替战斗时间。

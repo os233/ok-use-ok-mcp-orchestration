@@ -1,0 +1,258 @@
+"""Offline regression tests. No game, input, service or desktop session required."""
+
+import contextlib
+import csv
+import importlib.util
+import io
+import json
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import Mock, patch
+
+SPEC = importlib.util.spec_from_file_location(
+    "mcp_cli", Path(__file__).resolve().parents[1] / "scripts/mcp_cli.py"
+)
+cli = importlib.util.module_from_spec(SPEC)
+SPEC.loader.exec_module(cli)
+focus = cli._sibling("mcp_focus")
+guard = cli.config_guard
+
+
+def save(path, data):
+    path.write_text(json.dumps(data), encoding="utf-8")
+
+
+class LocalCase(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name).resolve()
+        self.logs = self.root / "logs/mcp"
+        self.logs.mkdir(parents=True)
+
+    def call(self, *args):
+        with contextlib.redirect_stdout(io.StringIO()) as out:
+            rc = cli.main(["--project", str(self.root), *args])
+        return rc, json.loads(out.getvalue())
+
+
+class TestFocus(LocalCase):
+    def round(self, name="round1", interrupted=False, game=False):
+        d = self.root / name
+        d.mkdir()
+        save(d / "stats.json", dict(run_id=name, elapsed=5, plugin=dict(
+            opened=True, back=True, home=True,
+            focus=dict(finished=True, samples=5, game_samples=0))))
+        save(d / "receipt.txt", dict(run_id=name, status="succeeded"))
+        events = [dict(kind="start", ms=10, game=False)]
+        if game or interrupted:
+            events.append(dict(kind="foreground", ms=11, game=game, initial=False))
+        events.append(dict(kind="end", ms=20))
+        (d / "focus.jsonl").write_text("\n".join(map(json.dumps, events)), encoding="utf-8")
+        save(d / "posts.json", [dict(ms=11, msg=6, state=1, success=True),
+                                dict(ms=14, msg=256), dict(ms=16, msg=6, state=0)])
+        save(d / "result.json", dict(sent=2, chars=2, down=2, up=2, exact=True, wrong=0,
+                                     job=None if interrupted else 0, skipped=int(interrupted),
+                                     focus_skips=int(interrupted)))
+        save(d / "timing.json", dict(sent=[[9, 0.01], [15, 0.02]],
+                                     received=[[10, 0.011], [16, 0.021]],
+                                     events=[["submit", 8], ["job_return", 21]]))
+        return d
+
+    def test_offline_report_separates_event_only_from_other_window(self):
+        self.round(game=True)
+        self.round("round2", interrupted=True)
+        with patch.object(cli, "load_mcpx", side_effect=AssertionError):
+            rc, report = self.call("focus-report", ".", "--csv", "results.csv")
+        self.assertEqual(rc, 0)
+        self.assertEqual(report["total"]["game_foreground_rate"], 0.5)
+        self.assertEqual(report["total"]["event_only_rounds"], 1)
+        self.assertEqual(report["rows"][0]["game_ms"], "1")
+        self.assertEqual(report["total"]["other_window_rounds"], 1)
+        self.assertEqual(report["total"]["posted"], 2)
+        self.assertEqual(report["complete_typing"]["rounds"], 1)
+        self.assertEqual(report["complete_typing"]["task_sent"], 1)
+        self.assertEqual(report["complete_typing"]["missing"], 0)
+        self.assertEqual(report["interrupted_skips"], 1)
+        with (self.root / "results.csv").open(encoding="utf-8-sig") as f:
+            self.assertEqual(len(list(csv.DictReader(f))), 2)
+        self.assertEqual(self.call("focus-report", ".", "--csv", "results.csv")[0], 2)
+
+    def test_duplicate_mismatched_and_incomplete_records(self):
+        self.round()
+        other = self.round("round2")
+        save(other / "receipt.txt", dict(run_id="round1", status="succeeded"))
+        rc, report = self.call("focus-report", ".")
+        self.assertEqual((rc, report["invalid"]), (2, [2]))
+        save(other / "stats.json", json.loads((self.root / "round1/stats.json").read_bytes()))
+        self.assertEqual(self.call("focus-report", ".")[1]["error"], "focus_report_failed")
+        (other / "focus.jsonl").write_text("", encoding="utf-8")
+        self.assertEqual(self.call("focus-report", ".")[1]["total"]["rounds"], 1)
+
+    def test_missing_char_is_not_filtered_from_complete_runs(self):
+        d = self.round()
+        data = json.loads((d / "result.json").read_bytes())
+        save(d / "result.json", {**data, "chars": 1, "exact": False})
+        data = json.loads((d / "timing.json").read_bytes())
+        save(d / "timing.json", {**data, "received": data["received"][:1]})
+        stats = focus.report(d)["complete_typing"]
+        self.assertEqual((stats["rounds"], stats["missing"], stats["mismatched_rounds"]), (1, 1, 1))
+
+    def test_sample_without_event_and_unknown_post_result(self):
+        folder = self.round()
+        stats = json.loads((folder / "stats.json").read_bytes())
+        stats["plugin"]["focus"]["game_samples"] = 1
+        save(folder / "stats.json", stats)
+        save(folder / "posts.json", [dict(ms=12, msg=6, state=1, success=None)])
+        report = focus.report(folder)
+        self.assertEqual(report["total"]["game_foreground_rounds"], 1)
+        self.assertEqual(report["total"]["event_only_rounds"], 0)
+        self.assertEqual(report["rows"][0]["post_unknown"], 1)
+        self.assertEqual(report["total"]["posted"], 0)
+
+    def test_monitor_delegates_and_unwinds_on_exception(self):
+        d = self.logs / "abc"
+        d.mkdir()
+        save(d / "status.json", dict(run_id="abc", state="failed"))
+        original = Mock(side_effect=[True, False])
+        interaction = SimpleNamespace(hwnd=11, post=original)
+        task = SimpleNamespace(executor=SimpleNamespace(
+            interaction=interaction, current_job=SimpleNamespace(owner="mcp:abc")))
+
+        def observe(hwnd, stop, ready, events, metrics):
+            events.append(dict(kind="start", ms=100, game=False))
+            ready.set()
+            stop.wait(3)
+            events.append(dict(kind="end", ms=130))
+
+        with (patch.dict(sys.modules, win32api=SimpleNamespace(GetTickCount=lambda: 110)),
+              patch.object(focus, "_observe", observe),
+              self.assertRaisesRegex(RuntimeError, "test failure"),
+              focus.monitor(task, self.logs)):
+            self.assertTrue(interaction.post(256, 10, 15))
+            self.assertFalse(interaction.post(6, 1, 0, hwnd=11))
+            raise RuntimeError("test failure")
+        self.assertIs(interaction.post, original)
+        self.assertEqual(original.call_count, 2)
+        original.assert_called_with(6, 1, 0, hwnd=11)
+        row = focus.report(self.logs)["rows"][0]
+        self.assertEqual((row["post_failed"], row["activations"]), (1, 1))
+        self.assertIsNone(row["typing_complete"])
+        self.assertNotIn("256", (d / "focus/posts.json").read_text())
+
+
+class TestConfig(LocalCase):
+    def setUp(self):
+        super().setUp()
+        self.device = self.root / "configs/devices.json"
+        self.device.parent.mkdir()
+        self.original = b'{"selected_exe":["HTGame.exe"],"other":1}\r\n'
+        self.device.write_bytes(self.original)
+        self.trackless = self.device.with_name("TracklessRealmTask.json")
+        self.trackless.write_bytes(b'{"team":3}')
+        self.temp = dict(selected_exe="", other=1)
+
+    def start(self):
+        marker = self.root / "src/interaction/NTEInteraction.py"
+        marker.parent.mkdir(parents=True)
+        marker.touch()
+        child = Mock(pid=20)
+        child.poll.return_value = None
+
+        def launch(*args, **kwargs):
+            save(self.device, self.temp)
+            save(self.trackless, dict(guard.DEFAULTS, team=3))
+            return child
+
+        with (patch.dict("os.environ", {"MCP_CONNECTION": ""}),
+              patch.object(cli, "service_probe", side_effect=[
+                  {"state": "offline"}, {"state": "idle", "pid": 20, "process_start_time": 3.5}]),
+              patch.object(cli.subprocess, "Popen", side_effect=launch)):
+            return self.call("start", "--no-game-input")
+
+    def close(self, pid=20, replaced=False):
+        client = Mock(connection={"pid": pid, "process_start_time": 3.5})
+        client.call.return_value = dict(pid=pid, state="exiting")
+        with (patch.object(cli, "load_mcpx", return_value=client),
+              patch.object(cli, "checked_runs", return_value=dict(
+                  latest_run=None, active_runs=[], unknown_runs=[])),
+              patch.object(cli, "is_pid_alive", return_value=replaced),
+              patch.object(cli, "recorded_process_alive", return_value=False)):
+            return self.call("close", "--expected-pid", str(pid), "--expected-latest", ".")
+
+    def test_owned_exit_restores_exact_bytes_and_removes_backups(self):
+        self.assertEqual(self.start()[0], 0)
+        self.assertEqual(self.close(21)[1]["reason"], "owner_mismatch")
+        self.assertNotEqual(self.device.read_bytes(), self.original)
+        rc, data = self.close()
+        self.assertEqual(rc, 0)
+        self.assertTrue(data["closed"])
+        self.assertEqual(set(data["configs"].values()), {"restored"})
+        self.assertEqual(self.device.read_bytes(), self.original)
+        self.assertEqual(self.trackless.read_bytes(), b'{"team":3}')
+        self.assertFalse(list(self.logs.glob(".config-*")))
+
+    def test_user_edit_kept_even_if_other_config_safe(self):
+        self.start()
+        edit = {**self.temp, "other": 99}
+        save(self.device, edit)
+        rc, data = self.close()
+        self.assertEqual(rc, 2)
+        self.assertTrue(data["closed"])
+        self.assertEqual(data["configs"]["devices.json"], "conflict")
+        self.assertEqual(json.loads(self.device.read_bytes()), edit)
+        self.assertEqual(self.trackless.read_bytes(), b'{"team":3}')
+        self.assertEqual(next(self.logs.glob(".config-*/devices.json")).read_bytes(), self.original)
+
+    def test_reused_pid_preserves_configs(self):
+        self.start()
+        rc, data = self.close(replaced=True)
+        self.assertEqual((rc, data["error"]), (2, "config_owner_changed"))
+        self.assertEqual(json.loads(self.device.read_bytes()), self.temp)
+        self.assertEqual(next(self.logs.glob(".config-*/devices.json")).read_bytes(), self.original)
+
+    def test_last_moment_edit_prevents_replace(self):
+        self.start()
+        read = guard.plain_file
+        reads = 0
+
+        def update(path):
+            nonlocal reads
+            if path == self.device:
+                reads += 1
+                if reads == 2:
+                    save(path, dict(other=33))
+            return read(path)
+
+        with patch.object(guard, "plain_file", side_effect=update):
+            rc, data = self.close()
+        self.assertEqual((rc, data["configs"]["devices.json"]), (2, "conflict"))
+        self.assertEqual(json.loads(self.device.read_bytes()), {"other": 33})
+        self.assertEqual(len(list(self.device.parent.iterdir())), 2)
+
+    def test_deleted_or_tampered_file_never_replaced(self):
+        self.start()
+        next(self.logs.glob(".config-*/devices.json")).write_bytes(b"bad backup")
+        self.trackless.unlink()
+        rc, data = self.close()
+        self.assertEqual(rc, 2)
+        self.assertFalse(self.trackless.exists())
+        self.assertEqual(data["configs"]["devices.json"], "invalid_backup")
+        self.assertEqual(json.loads(self.device.read_bytes()), self.temp)
+
+    def test_unexpected_change_at_start_and_late_defaults_are_not_owned(self):
+        state = guard.snapshot(self.root, self.logs)
+        save(self.device, {**self.temp, "other": True})
+        guard.seal(self.root, self.logs, state)
+        save(self.trackless, dict(guard.DEFAULTS, team=3))
+        self.assertEqual(set(guard.restore(self.root, self.logs, state).values()), {"conflict"})
+
+    def test_invalid_config_blocks_start_without_launch(self):
+        self.device.write_bytes(b"{")
+        rc, data = self.start()
+        self.assertEqual((rc, data["error"]), (2, "config_backup_failed"))
+        self.assertEqual(self.device.read_bytes(), b"{")
+        self.assertFalse(list(self.logs.glob(".config-*")))

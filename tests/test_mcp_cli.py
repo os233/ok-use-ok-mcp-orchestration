@@ -212,7 +212,8 @@ class TestMcpCli(unittest.TestCase):
                     rc, out = self._run_cli(args)
                     result = json.loads(out)
                     self.assertEqual(rc, 0 if perm["ready"] else 2)
-                    self.assertEqual(result["next"], "start_here" if perm["ready"] else "verify_window")
+                    expected_next = "start_here" if perm["ready"] else "verify_window"
+                    self.assertEqual(result["next"], expected_next)
                     self.assertFalse(result["started"] or result["submitted"])
             spawn.assert_not_called()
             self.assertEqual(list(Path(tmp).iterdir()), [])
@@ -220,6 +221,7 @@ class TestMcpCli(unittest.TestCase):
     def test_nte_launcher_plan_can_explicitly_start_without_game_input(self):
         with (
             tempfile.TemporaryDirectory() as tmp,
+            patch.object(mcp_cli.config_guard, "snapshot", side_effect=AssertionError),
             patch.dict(os.environ, {"MCP_CONNECTION": ""}),
             patch.object(mcp_cli.sys, "platform", "win32"),
             patch.object(mcp_cli, "service_probe", return_value={"state": "offline"}),

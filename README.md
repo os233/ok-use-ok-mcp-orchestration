@@ -4,6 +4,8 @@
 
 只想知道上一次为什么失败？直接看[离线复盘](#离线复盘)。只想确认当前界面？从[只读观察](#只读观察)开始。
 
+排查后台失焦时，见[焦点监测与多轮 CSV](references/focus.md)。已有记录可离线运行 `focus-report`。新启动的 ok-nte 实例会自动保护已有的设备和轨外之境配置，见[自动恢复范围和冲突处理](references/mcp-client.md#配置恢复)。
+
 ## 安装与依赖
 
 将整个目录放入宿主发现的 skills 目录，例如项目内的 `.agents/skills/ok-use-ok-mcp-orchestration`，或用户目录下的 `.codex/skills/`、`.codebuddy/skills/`、`.claude/skills/`。保留文件夹名称。若已有项目副本，确认当前宿主加载了哪一份。
@@ -15,7 +17,7 @@ $skill = Join-Path $HOME '.codex\skills\ok-use-ok-mcp-orchestration'
 $cli = Join-Path $skill 'scripts\mcp_cli.py'
 ```
 
-- 离线操作（`status`、`recover`、`audit`、`retro-init`）和单元测试只需 Python 3.12 标准库。
+- 离线操作（`status`、`recover`、`audit`、`focus-report`、`retro-init`）和单元测试只需 Python 3.12 标准库。实机焦点观察使用项目已有的 pywin32。
 - 在线操作复用目标项目安装的 ok-script，CLI 使用目标环境中的 ok-script 实例发现接口，通过 Python 标准库直连本机 MCP。项目无需提供 `tools/mcp/_mcpx.py`。
 - 启动服务 `start` 还会使用运行环境中的 psutil。
 - 用 Python 操作桌面前，按 [ok-use](https://github.com/ok-oldking/ok-use) 说明安装并切到 ok-use 解释器。新环境可用 `uv tool install ok-use`。直接用已配置的 ok-use MCP 看图无需再安装 Python 客户端。

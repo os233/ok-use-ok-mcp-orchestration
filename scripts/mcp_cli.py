@@ -26,6 +26,16 @@ DEFAULT_STALL_TIMEOUT = 0
 DEFAULT_POLL_INTERVAL = 5.0
 
 
+def _sibling(name):
+    spec = importlib.util.spec_from_file_location(name, Path(__file__).with_name(name + ".py"))
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+config_guard = _sibling("mcp_config")
+
+
 def _is_positive_finite(value):
     return type(value) in (int, float) and math.isfinite(value) and value > 0
 
@@ -89,6 +99,9 @@ def build_parser():
 
     audit = sub.add_parser("audit", help="离线复盘多次执行, 不连接服务或重投")
     audit.add_argument("ids", nargs="+", type=run_identifier)
+    focus = sub.add_parser("focus-report", help="离线汇总前台切换、激活与输入记录")
+    focus.add_argument("directory", type=Path)
+    focus.add_argument("--csv", type=Path, help="新建逐轮 CSV, 不覆盖已有文件")
     recover = sub.add_parser("recover", help="只读本地记录, 不连接服务或重投")
     lookup = recover.add_mutually_exclusive_group(required=True)
     lookup.add_argument("--run-id", type=run_identifier)
@@ -918,6 +931,13 @@ def launch_once(root, args, pending):
     if args.check_only:
         return {"state": "planned", "next": "start_here", "idle": False,
                 "started": False, "submitted": False, **plan}
+    guard = None
+    if (args.config == "src.config:config"
+            and (root / "src/interaction/NTEInteraction.py").is_file()):
+        try:
+            guard = config_guard.snapshot(root, pending.parent)
+        except (OSError, ValueError) as exc:
+            return startup_failure("config_backup_failed", cause=type(exc).__name__)
     command = [sys.executable, "-m", "ok", "mcp", "--config", args.config, "--port", "0"]
     try:
         child = subprocess.Popen(
@@ -926,6 +946,8 @@ def launch_once(root, args, pending):
             creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
         )
     except OSError as exc:
+        if guard:
+            config_guard.restore(root, pending.parent, guard)
         return startup_failure("launch_failed", cause=type(exc).__name__)
     pending.write_text(str(child.pid), encoding="ascii")
     deadline = time.monotonic() + args.wait_ready
@@ -944,7 +966,17 @@ def launch_once(root, args, pending):
             stamp = probe.get("process_start_time")
             if _is_positive_finite(stamp):
                 receipt = pending.with_name(".started.json")
-                receipt.write_text(json.dumps({"pid": pid, "start": stamp}), encoding="ascii")
+                owner = {"pid": pid, "start": stamp}
+                if guard:
+                    owner["config_guard"] = guard
+                    try:
+                        config_guard.seal(root, pending.parent, guard)
+                    except (OSError, ValueError):
+                        probe = dict(probe, error="config_checkpoint_failed", next="verify_config")
+                    probe = {**probe, "protected_configs": list(guard["files"])}
+                receipt.write_text(json.dumps(owner), encoding="ascii")
+            elif guard:
+                probe = dict(probe, error="missing_process_stamp", next="verify_config")
             pending.unlink()
             result = {**probe, "started": True, "launcher_pid": child.pid, **plan}
             return check_service_permissions(result, target, plan.get("target_pid"))
@@ -955,12 +987,23 @@ def launch_once(root, args, pending):
 
 
 def start_service(root, args):
+    return locked_service(root, args, close=False)
+
+
+def close_owned(root, args):
+    return locked_service(root, args, close=True)
+
+
+def locked_service(root, args, *, close):
+    if close and (args.artifact_dir != DEFAULT_ARTIFACT_DIR
+                  or not (root / DEFAULT_ARTIFACT_DIR / ".started.json").is_file()):
+        return {"closed": False, "submitted": False, "reason": "no_start_receipt"}
     if args.artifact_dir != DEFAULT_ARTIFACT_DIR:
         return startup_failure("unsupported_artifact_dir")
-    if not re.fullmatch(r"[A-Za-z_]\w*(?:\.\w+)*:[A-Za-z_]\w*", args.config):
+    if not close and not re.fullmatch(r"[A-Za-z_]\w*(?:\.\w+)*:[A-Za-z_]\w*", args.config):
         return startup_failure("invalid_config")
     directory = root / DEFAULT_ARTIFACT_DIR
-    if args.check_only:
+    if not close and args.check_only:
         return launch_once(root, args, directory / ".startup.pid")
     directory.mkdir(parents=True, exist_ok=True)
     # The OS releases the lock even when the starting CLI is interrupted.
@@ -976,17 +1019,23 @@ def start_service(root, args):
 
                 fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except OSError as exc:
+            if close:
+                return {"closed": False, "submitted": False, "reason": "startup_lock_unavailable"}
             return startup_failure("startup_lock_unavailable", cause=type(exc).__name__)
+        if close:
+            return _close_owned(root, args)
         return launch_once(root, args, directory / ".startup.pid")
 
 
-def close_owned(root, args):
+def _close_owned(root, args):
     """Exit through the pinned host only after confirming ownership and idle runs."""
     blocked = {"closed": False, "submitted": False}
     receipt = root / DEFAULT_ARTIFACT_DIR / ".started.json"
     if args.artifact_dir != DEFAULT_ARTIFACT_DIR or not receipt.is_file():
         return {**blocked, "reason": "no_start_receipt"}
-    owner = json.loads(receipt.read_bytes())
+    receipt_bytes = receipt.read_bytes()
+    owner = json.loads(receipt_bytes)
+    guard = owner.pop("config_guard", None)
     pid = args.expected_pid
     with closing(load_mcpx(root)) as client:
         stamp = client.connection.get("process_start_time")
@@ -1005,7 +1054,20 @@ def close_owned(root, args):
         if time.monotonic() >= deadline:
             return {**blocked, "reason": "exit_timeout"}
         time.sleep(0.2)
-    return {"pid": pid, "closed": True, "submitted": False}
+    result = {"pid": pid, "closed": True, "submitted": False}
+    if guard is not None:
+        try:
+            connection = read_connection_info(root)
+            if (receipt.read_bytes() != receipt_bytes or is_pid_alive(pid)
+                    or connection["pid_alive"] or connection.get("error")):
+                return dict(result, error="config_owner_changed")
+            restored = config_guard.restore(root, receipt.parent, guard)
+            result["configs"] = restored
+            if any(v not in ("unchanged", "restored") for v in restored.values()):
+                result["error"] = "config_review_required"
+        except (OSError, ValueError, KeyError, TypeError):
+            result["error"] = "config_review_required"
+    return result
 
 
 def input_permissions(pid, target):
@@ -1377,7 +1439,17 @@ def main(argv=None):
     if args.cmd == "close":
         result = close_owned(root, args)
         show(result)
-        return 0 if result["closed"] else 2
+        return 0 if result["closed"] and not result.get("error") else 2
+    if args.cmd == "focus-report":
+        try:
+            data = _sibling("mcp_focus").report(
+                root / args.directory, root / args.csv if args.csv else None
+            )
+        except (OSError, ValueError) as exc:
+            show({"error": "focus_report_failed", "cause": type(exc).__name__, "submitted": False})
+            return 2
+        show(data)
+        return 0 if data["rows"] and not data["invalid"] else 2
     if args.cmd == "audit":
         if len(set(args.ids)) != len(args.ids):
             parser.error("duplicate run ID")
