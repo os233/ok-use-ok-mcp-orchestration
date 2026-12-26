@@ -21,6 +21,113 @@ focus = cli._sibling("mcp_focus")
 guard = cli.config_guard
 
 
+class LoginTests(unittest.TestCase):
+    def run_login(self, states, allowed=False):
+        helper = cli._sibling("nte_login")
+        ui = self.ui = Mock()
+        self.result = {"borrowed": False, "restored": False}
+        elapsed = [0]
+        ui.observe.side_effect = lambda: states.pop(0) if len(states) > 1 else states[0]
+        ui.original_active.return_value = True
+
+        def advance(delay):
+            elapsed[0] += delay
+
+        return helper.login(ui, self.result, allowed, clock=lambda: elapsed[0],
+                            sleep=advance)
+
+    def test_background_waits_for_stable_controls_and_does_not_retry(self):
+        for frame in ("waiting", "unknown"):
+            self.assertEqual(self.run_login(["ready", frame]), "login_not_ready")
+            self.ui.click_once.assert_not_called()
+            self.ui.focus_game.assert_not_called()
+        self.assertEqual(self.run_login(["waiting", "ready", "ready", "unknown"], True),
+                         "verify_hud")
+        self.ui.click_once.assert_called_once()
+        self.ui.focus_game.assert_not_called()
+        self.assertEqual(self.run_login(["ready"]), "check_login")
+        self.ui.click_once.assert_called_once()
+
+    def test_permission_does_not_allow_blind_focus_or_click(self):
+        self.assertEqual(self.run_login(["unknown"], True), "login_not_ready")
+        self.ui.focus_game.assert_not_called()
+        self.assertEqual(self.run_login(["waiting"], True), "login_not_ready")
+        self.ui.focus_game.assert_called_once()
+        self.ui.click_once.assert_not_called()
+        self.ui.restore.assert_called_once()
+        self.assertTrue(self.result["restored"])
+
+    def test_restore_even_on_click_error(self):
+        helper = cli._sibling("nte_login")
+        ui = Mock()
+        ui.observe.side_effect = lambda: "ready" if ui.focus_game.called else "waiting"
+        ui.click_once.side_effect = TimeoutError
+        ui.original_active.return_value = False
+        report = {"borrowed": False}
+        with self.assertRaises(TimeoutError):
+            helper.login(ui, report, True, clock=iter(range(300)).__next__, sleep=lambda _: None)
+        ui.restore.assert_called_once()
+        self.assertFalse(report["restored"])
+
+    def test_user_switch_takes_priority_over_restoring_previous_window(self):
+        desktop_class = cli._sibling("nte_login").Desktop
+        desktop = desktop_class.__new__(desktop_class)
+        desktop.hwnd, desktop.pid, desktop.original, desktop.original_pid = 10, 11, 20, 21
+        desktop.client = Mock()
+        desktop.gui = Mock()
+        desktop.owner = lambda hwnd: hwnd + 1
+        desktop.gui.GetForegroundWindow.return_value = 30
+        desktop.restore()
+        desktop.client.window_action.assert_not_called()
+        desktop.gui.GetForegroundWindow.return_value = 10
+        desktop.restore()
+        desktop.client.window_action.assert_called_once_with(window=20, action="focus")
+
+    def test_background_click_holds_only_on_target_and_restores_cursor(self):
+        helper = cli._sibling("nte_login")
+        target = {"window": 77, "x": 640, "y": 621}
+        point, original = (900, 950), (10, 20)
+        for fails in (True, False):
+            mouse, client = Mock(), Mock()
+            mouse.GetAsyncKeyState.return_value = 0
+            mouse.GetCursorPos.side_effect = [original, point, point]
+            client.mouse_down.side_effect = TimeoutError if fails else None
+            ctx = self.assertRaises(TimeoutError) if fails else contextlib.nullcontext()
+            with ctx:
+                helper.background_click(client, mouse, target, point, Mock(), sleep=Mock())
+            client.mouse_down.assert_called_once_with(mode="background", **target)
+            client.mouse_up.assert_called_once_with(mode="background", **target)
+            self.assertEqual(mouse.SetCursorPos.call_args.args, (original,))
+
+    def test_background_click_yields_to_user_movement(self):
+        mouse, client = Mock(), Mock()
+        mouse.GetAsyncKeyState.return_value = 0
+        mouse.GetCursorPos.side_effect = [(10, 20), (77, 88), (77, 88)]
+        with self.assertRaises(ValueError):
+            cli._sibling("nte_login").background_click(client, mouse, {}, (20, 30), Mock(), Mock())
+        client.mouse_down.assert_not_called()
+        mouse.SetCursorPos.assert_called_once_with((20, 30))
+
+    def test_login_uses_highlights_for_gear_and_requires_account_control(self):
+        try:
+            from PIL import Image, ImageDraw
+        except ImportError:
+            self.skipTest("Pillow required for image classification")
+        helper = cli._sibling("nte_login")
+        night = Image.new("L", (1280, 720))
+        for x, y in [(1235, 18), (620, 612), (1230, 214)]:
+            ImageDraw.Draw(night).rectangle((x, y, x + 16, y + 18), fill=255)
+        day = night.copy()
+        day.paste(230, (1230, 10, 1260, 48))
+        ImageDraw.Draw(day).rectangle((1235, 18, 1251, 36), fill=255)
+        reference = helper.controls(night)
+        self.assertEqual(helper.classify(reference, day), "ready")
+        day.paste(130, (1226, 205, 1262, 247))
+        self.assertEqual(helper.classify(reference, day), "waiting")
+        day.paste(0, (595, 607, 685, 636))
+        self.assertEqual(helper.classify(reference, day), "unknown")
+
+
 class LauncherGuardTests(unittest.TestCase):
     def test_restore_on_timeout_and_never_disable_visible_window(self):
         with patch.dict(sys.modules, mcp_cli=cli):

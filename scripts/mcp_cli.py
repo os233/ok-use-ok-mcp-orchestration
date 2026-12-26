@@ -83,6 +83,11 @@ def build_parser():
     doctor = sub.add_parser("doctor", help="Check dependencies without contacting MCP")
     doctor.add_argument("mode", choices=("online", "start", "desktop"))
 
+    login = sub.add_parser("login", allow_abbrev=False, help="Check NTE login and click once")
+    login.add_argument("--launch-dir", type=Path, required=True)
+    login.add_argument("--ok-use-pid", type=int, required=True)
+    login.add_argument("--allow-foreground", action="store_true")
+
     preflight = sub.add_parser("preflight", help="检查本地连接、run 与版本基线")
     preflight.add_argument("--target-exe", help="Windows target process name")
     close = sub.add_parser("close", help="仅关闭本工具启动且已核对空闲的 MCP")
@@ -1471,6 +1476,22 @@ def main(argv=None):
         parser.error("timeout and interval must be positive, stall-timeout must be nonnegative")
     root = Path(args.project).resolve(strict=True)
     artifact_dir = getattr(args, "artifact_dir", DEFAULT_ARTIFACT_DIR)
+    if args.cmd == "login":
+        state = read_connection_info(root, artifact_dir)
+        if state["pid_alive"] or state.get("error") or os.environ.get("MCP_CONNECTION"):
+            show({"phase": "login", "submitted": False, "next": "guide"})
+            return 2
+        desktop = Path.home() / "AppData/Roaming/uv/tools/ok-use/Scripts/python.exe"
+        command = [str(desktop), "-I", "-B", str(Path(__file__).with_name("nte_login.py")),
+                   str(args.launch_dir.resolve()), str(args.ok_use_pid)]
+        if args.allow_foreground:
+            command.append("--allow-foreground")
+        try:
+            result = subprocess.run(command, cwd=root, check=False)
+        except OSError:
+            show({"phase": "login", "submitted": False, "next": "check_ok_use"})
+            return 2
+        return result.returncode
     if args.cmd == "close":
         result = close_owned(root, args)
         show(result)

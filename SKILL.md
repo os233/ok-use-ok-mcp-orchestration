@@ -45,7 +45,7 @@ description: 在 ok-nte 等 ok-script 项目中协调 ok-use 窗口观察与 MCP
 
 ## 用户要拉起或恢复进程
 
-异环客户端已关闭且获准后台启动时，先按[官方启动器后台点击](references/mcp-client.md#官方启动器后台点击)用 ok-use 点击「开始游戏」和「进入游戏」。不要直接运行 HTGame.exe。游戏就绪后再检查输入权限和 MCP 启动计划。
+异环客户端已关闭且获准启动时，按[官方启动器后台点击](references/mcp-client.md#官方启动器后台点击)用 ok-use 后台点「开始游戏」，再用 `login` 等待登录控件并限次点击。禁止直接运行 HTGame.exe。默认全程后台，仅用户明确授权本轮前台登录时可传 `--allow-foreground`。确认队伍 HUD 和窗口恢复后再预检 MCP。分开记录启动、登录和任务的前台情况。
 
 1. 确认可信项目、解释器、GUI 与授权范围。先运行 `guide`。只读检查、恢复已有运行 ID 或仅要求等待时，不启动进程。
 2. 仅在确认需要启动且状态为 `offline` 时选启动方式。Windows 异环先运行 `start --check-only --target-exe HTGame.exe`，核对窗口 PID。返回 `start_here` 时由当前环境执行一次 `start --target-exe HTGame.exe --wait-ready 60`。返回 `use_authorized_elevated_launcher` 时，确认已有授权且 ok-use 的 `get_status` 显示已提升，用其 `run_command` 在项目根目录直接运行同一启动命令，复用项目解释器，不弹 UAC。不要先启动普通服务。测轴改用配套 workflow 的 start 保留预设。已有实例、权限未知或失联时停止新建。
