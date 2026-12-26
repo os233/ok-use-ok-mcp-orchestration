@@ -77,13 +77,15 @@ $run = '替换为真实ID'
 .\.venv\Scripts\python.exe $cli --project . guide
 ```
 
-仅当 `guide` 返回 `offline` 且已获准启动时，才执行以下命令。
+仅当 `guide` 返回 `offline` 且已获准启动时，先检查启动权限。以下为 Windows 异环示例。
 
 ```powershell
-.\.venv\Scripts\python.exe $cli --project . start --wait-ready 60
+.\.venv\Scripts\python.exe $cli --project . start --check-only --target-exe HTGame.exe
 ```
 
-只有 `start` 会启动服务。它不提交任务，也不自动提权。已有服务会返回 `started=false`，原环境保持不变。超时后用 `guide --wait-ready 60` 续查，保留启动锁和 PID 文件。只有本轮确认启动的新服务，才能在获授权并再次核实 PID 与空闲状态后关闭。
+返回 `start_here` 时去掉 `--check-only`，加 `--wait-ready 60` 启动一次。返回 `use_authorized_elevated_launcher` 时仅通过已获授权且已提升的启动环境执行，不先启动普通权限服务。[启动诊断](references/mcp-client.md#显式启动与故障定位)说明了已有实例、权限未知和只读场景。
+
+启动不会提交任务或自动提权。已有服务会返回 `started=false`，原环境保持不变。超时后用 `guide --wait-ready 60` 续查，保留启动锁和 PID 文件。只有本轮确认启动的新服务，才能在获授权并再次核实 PID 与空闲状态后关闭。
 
 服务空闲时，检查能否从同一实例取得新截图。
 

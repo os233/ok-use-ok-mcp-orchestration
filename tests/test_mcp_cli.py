@@ -170,6 +170,115 @@ class TestMcpCli(unittest.TestCase):
             self.assertFalse(json.loads(out)["started"])
             child.terminate.assert_not_called()
 
+    def test_start_blocks_underprivileged_nte_launcher_before_popen(self):
+        with (
+            tempfile.TemporaryDirectory() as tmp,
+            patch.dict(os.environ, {"MCP_CONNECTION": ""}),
+            patch.object(mcp_cli.sys, "platform", "win32"),
+            patch.object(mcp_cli, "service_probe", return_value={"state": "offline"}),
+            patch.object(mcp_cli, "input_permissions", return_value={
+                "target_pid": 123, "target_elevated": True, "service_elevated": False,
+                "ready": False,
+            }) as inspect,
+            patch.object(mcp_cli.subprocess, "Popen", side_effect=AssertionError("wrong token")),
+        ):
+            marker = Path(tmp) / "src/interaction/NTEInteraction.py"
+            marker.parent.mkdir(parents=True)
+            marker.touch()
+            rc, out = self._run_cli(["--project", tmp, "start"])
+            data = json.loads(out)
+            self.assertEqual(rc, 2)
+            self.assertFalse(data["started"] or data["submitted"])
+            self.assertEqual(data["next"], "use_authorized_elevated_launcher")
+            inspect.assert_called_once_with(os.getpid(), "HTGame.exe")
+            self.assertFalse((Path(tmp) / "logs/mcp/.startup.pid").exists())
+
+    def test_start_plan_is_read_only_and_requires_one_known_target(self):
+        with (
+            tempfile.TemporaryDirectory() as tmp,
+            patch.dict(os.environ, {"MCP_CONNECTION": ""}),
+            patch.object(mcp_cli, "service_probe", return_value={"state": "offline"}),
+            patch.object(mcp_cli.subprocess, "Popen") as spawn,
+        ):
+            args = ["--project", tmp, "start", "--check-only", "--target-exe", "Game.exe"]
+            for perm in (
+                {"ready": False, "reason": "token_unavailable"},
+                {"ready": False, "reason": "target_not_unique", "matches": 0},
+                {"ready": False, "reason": "target_not_unique", "matches": 2},
+                {"ready": True, "target_pid": 51, "target_elevated": False,
+                 "service_elevated": False},
+            ):
+                with patch.object(mcp_cli, "input_permissions", return_value=perm):
+                    rc, out = self._run_cli(args)
+                    result = json.loads(out)
+                    self.assertEqual(rc, 0 if perm["ready"] else 2)
+                    self.assertEqual(result["next"], "start_here" if perm["ready"] else "verify_window")
+                    self.assertFalse(result["started"] or result["submitted"])
+            spawn.assert_not_called()
+            self.assertEqual(list(Path(tmp).iterdir()), [])
+
+    def test_nte_launcher_plan_can_explicitly_start_without_game_input(self):
+        with (
+            tempfile.TemporaryDirectory() as tmp,
+            patch.dict(os.environ, {"MCP_CONNECTION": ""}),
+            patch.object(mcp_cli.sys, "platform", "win32"),
+            patch.object(mcp_cli, "service_probe", return_value={"state": "offline"}),
+            patch.object(mcp_cli, "input_permissions", side_effect=AssertionError),
+            patch.object(mcp_cli.subprocess, "Popen", side_effect=AssertionError),
+        ):
+            marker = Path(tmp) / "src/interaction/NTEInteraction.py"
+            marker.parent.mkdir(parents=True)
+            marker.touch()
+            rc, out = self._run_cli(["--project", tmp, "start", "--check-only", "--no-game-input"])
+            self.assertEqual(rc, 0)
+            self.assertEqual(json.loads(out)["next"], "start_here")
+
+    def test_start_verifies_child_permissions_and_keeps_receipt_if_target_changes(self):
+        child = Mock(pid=44)
+        child.poll.return_value = None
+        ready = {"state": "idle", "idle": True, "pid": 45, "process_start_time": 4.5,
+                 "submitted": False}
+        before = {"ready": True, "target_pid": 123, "target_elevated": True,
+                  "service_elevated": True}
+        for after, error in (
+            (before, None), ({**before, "target_pid": 456}, "target_pid_changed"),
+            ({**before, "service_elevated": False, "ready": False}, "input_permissions_failed"),
+        ):
+            with (
+                self.subTest(after=after), tempfile.TemporaryDirectory() as tmp,
+                patch.dict(os.environ, {"MCP_CONNECTION": ""}),
+                patch.object(mcp_cli, "service_probe", side_effect=[{"state": "offline"}, ready]),
+                patch.object(mcp_cli, "belongs_to_launcher", return_value=True),
+                patch.object(mcp_cli, "input_permissions", side_effect=[before, after]) as check,
+                patch.object(mcp_cli.subprocess, "Popen", return_value=child) as spawn,
+            ):
+                rc, out = self._run_cli(["--project", tmp, "start", "--target-exe", "Game.exe"])
+                result = json.loads(out)
+                self.assertEqual(rc, 2 if error else 0)
+                self.assertEqual(result.get("error"), error)
+                self.assertTrue(result["started"])
+                self.assertFalse(result["submitted"])
+                self.assertEqual([c.args[0] for c in check.call_args_list], [os.getpid(), 45])
+                self.assertEqual(result["input_permissions"], after)
+                receipt = Path(tmp) / "logs/mcp/.started.json"
+                self.assertEqual(json.loads(receipt.read_bytes())["pid"], 45)
+                spawn.assert_called_once()
+
+    def test_start_existing_mismatch_is_not_replaced(self):
+        with (
+            tempfile.TemporaryDirectory() as tmp,
+            patch.object(mcp_cli, "service_probe", return_value={
+                "state": "idle", "idle": True, "pid": 52, "submitted": False,
+            }),
+            patch.object(mcp_cli, "input_permissions", return_value={"ready": False}) as check,
+            patch.object(mcp_cli.subprocess, "Popen") as spawn,
+        ):
+            rc, out = self._run_cli(["--project", tmp, "start", "--target-exe", "Game.exe"])
+            self.assertEqual(rc, 2)
+            self.assertFalse(json.loads(out)["started"])
+            check.assert_called_once_with(52, "Game.exe")
+            spawn.assert_not_called()
+
     def test_start_only_once(self):
         offline = {"state": "offline"}
         ready = {"state": "idle", "idle": True, "pid": 45, "submitted": False}

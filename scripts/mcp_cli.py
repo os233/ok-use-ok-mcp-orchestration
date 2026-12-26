@@ -54,7 +54,7 @@ def add_wait_options(parser):
 
 def add_input_options(parser):
     target = parser.add_mutually_exclusive_group()
-    target.add_argument("--target-exe", help="提交前核对 Windows 目标进程权限, ok-nte 默认 HTGame.exe")
+    target.add_argument("--target-exe", help="核对 Windows 目标进程权限, ok-nte 默认 HTGame.exe")
     target.add_argument("--no-game-input", action="store_true",
                         help="仅用于已核实不向游戏发输入的只读探针或启动流程")
 
@@ -95,6 +95,8 @@ def build_parser():
     lookup.add_argument("--after", type=run_identifier, help="提交前记录的运行 ID")
 
     start = sub.add_parser("start", help="显式启动可信项目的 MCP, 不提交任务")
+    add_input_options(start)
+    start.add_argument("--check-only", action="store_true", help="只读核对已有实例或启动权限")
     start.add_argument("--config", default="src.config:config")
     start.add_argument(
         "--wait-ready", type=int, choices=range(1, 121), default=45, metavar="SECONDS"
@@ -865,10 +867,33 @@ def belongs_to_launcher(pid, launcher):
         return False
 
 
+def game_input_target(root, args):
+    if args.no_game_input:
+        return None
+    if args.target_exe:
+        return args.target_exe
+    if sys.platform == "win32" and (root / "src/interaction/NTEInteraction.py").is_file():
+        return "HTGame.exe"
+    return None
+
+
+def check_service_permissions(result, target, expected_target_pid=None):
+    if not target or not result.get("idle"):
+        return result
+    permissions = input_permissions(result["pid"], target)
+    result["input_permissions"] = permissions
+    if not permissions["ready"]:
+        result.update(error="input_permissions_failed", next="check_service")
+    elif expected_target_pid is not None and permissions["target_pid"] != expected_target_pid:
+        result.update(error="target_pid_changed", next="verify_window")
+    return result
+
+
 def launch_once(root, args, pending):
+    target = game_input_target(root, args)
     probe = service_probe(root, args)
     if probe["state"] != "offline":
-        return {**probe, "started": False}
+        return check_service_permissions({**probe, "started": False}, target)
     if os.environ.get("MCP_CONNECTION"):
         return startup_failure("connection_override_offline")
     if pending.exists():
@@ -879,6 +904,20 @@ def launch_once(root, args, pending):
             return startup_failure("startup_pending", launcher_pid=int(saved))
     if read_connection_info(root)["pid_alive"]:
         return startup_failure("unconfirmed_connection")
+    plan = {}
+    if target:
+        permissions = input_permissions(os.getpid(), target)
+        plan = {"target_exe": target, "target_pid": permissions.get("target_pid"),
+                "target_elevated": permissions.get("target_elevated"),
+                "launcher_elevated": permissions.get("service_elevated")}
+        if not permissions["ready"]:
+            if permissions.get("target_elevated") and permissions.get("service_elevated") is False:
+                return startup_failure("launcher_permission_mismatch", **plan,
+                                       next="use_authorized_elevated_launcher")
+            return startup_failure(permissions["reason"], **plan, next="verify_window")
+    if args.check_only:
+        return {"state": "planned", "next": "start_here", "idle": False,
+                "started": False, "submitted": False, **plan}
     command = [sys.executable, "-m", "ok", "mcp", "--config", args.config, "--port", "0"]
     try:
         child = subprocess.Popen(
@@ -907,7 +946,8 @@ def launch_once(root, args, pending):
                 receipt = pending.with_name(".started.json")
                 receipt.write_text(json.dumps({"pid": pid, "start": stamp}), encoding="ascii")
             pending.unlink()
-            return {**probe, "started": True, "launcher_pid": child.pid}
+            result = {**probe, "started": True, "launcher_pid": child.pid, **plan}
+            return check_service_permissions(result, target, plan.get("target_pid"))
         remaining = deadline - time.monotonic()
         if remaining <= 0:
             return startup_failure("startup_timeout", launcher_pid=child.pid, next="guide")
@@ -920,6 +960,8 @@ def start_service(root, args):
     if not re.fullmatch(r"[A-Za-z_]\w*(?:\.\w+)*:[A-Za-z_]\w*", args.config):
         return startup_failure("invalid_config")
     directory = root / DEFAULT_ARTIFACT_DIR
+    if args.check_only:
+        return launch_once(root, args, directory / ".startup.pid")
     directory.mkdir(parents=True, exist_ok=True)
     # The OS releases the lock even when the starting CLI is interrupted.
     with (directory / ".startup.lock").open("a+b") as lock:
@@ -1356,7 +1398,9 @@ def main(argv=None):
     if args.cmd == "start":
         result = start_service(root, args)
         show(result)
-        return 0 if result["idle"] else (3 if result["state"] == "busy" else 2)
+        if result["state"] == "busy":
+            return 3
+        return 0 if result["state"] in ("planned", "idle") and not result.get("error") else 2
     if args.cmd == "status":
         conn = read_connection_info(root, artifact_dir=artifact_dir)
         show(conn)
@@ -1376,19 +1420,9 @@ def main(argv=None):
         return run_online(client, root, args, preparsed=preparsed)
 
 
-def submission_target(root, args, tool):
-    if tool not in ("run_task", "run_code") or args.no_game_input:
-        return None
-    if args.target_exe:
-        return args.target_exe
-    if sys.platform == "win32" and (root / "src/interaction/NTEInteraction.py").is_file():
-        return "HTGame.exe"
-    return None
-
-
 def prepare_submission(client, root, args, tool, artifact_dir):
     pid = client.connection["pid"]
-    target = submission_target(root, args, tool)
+    target = game_input_target(root, args) if tool in ("run_task", "run_code") else None
     target_pid = None
     anchor = getattr(args, "expected_latest", None)
     expected = getattr(args, "expected_pid", None)

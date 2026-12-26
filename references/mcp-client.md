@@ -16,11 +16,17 @@ if ($LASTEXITCODE -ne 0) { throw 'Input preflight failed' }
 
 `start [--config src.config:config] [--wait-ready 45]` 使用当前解释器和项目工作目录运行 `-m ok mcp --port 0`，只支持默认产物目录。等待范围为 1–120 秒，单次网络调用有独立超时。配置会加载项目代码，必须使用可信项目与对应虚拟环境。Windows 隐藏启动，不请求管理员权限。使用 ok-script 运行环境已有的 psutil 核对父子关系。
 
+Windows 异环冷启动前用 `start --check-only --target-exe HTGame.exe`。其他游戏换成实际进程名。该命令只读，核对已有实例或比较当前 CLI 进程与唯一游戏进程的提升状态。核对 `target_pid` 与目标窗口匹配。已有在线实例时按其实际 PID 检查，禁止重复启动。
+
+- `next=start_here` 时在当前环境执行一次去掉 `--check-only` 的启动命令。
+- `next=use_authorized_elevated_launcher` 时退出 2，未创建服务。仅在授权范围内且 ok-use 的 `get_status` 已确认 `elevated=true` 时，使用 `run_command`，指定 `shell="none"`、项目根目录和项目虚拟环境解释器的绝对路径，执行同一个启动入口，超时留足启动等待时间。不要额外请求提权。权限不明、目标缺失或多实例时保持只读。
+- 实际 `start` 在项目锁内重新检查，启动后用服务 PID 复核 `input_permissions.ready`。启动期间游戏 PID 变化或服务权限不匹配会返回错误。即使 `started=true` 也须停止交接，先查 `guide` 和本轮归属，不能再启动一次。
+
 同项目启动请求通过 `logs/mcp/.startup.lock` 的操作系统文件锁串行化，文件存在不表示正在上锁。等待期间 `.startup.pid` 保存启动器 PID。即使等待超时，后续调用也会检查该 PID。不要靠删除文件重试。只有启动时确认归属且退出前再次核实实际服务 PID 与空闲状态，才能在授权范围内关闭本轮服务。
 
 | 结果 | 处理 |
 | --- | --- |
-| idle / busy | 退出码 0 / 3。按服务 pid 确认窗口或等待已有任务 |
+| idle / busy | 正常空闲退出 0，忙碌退出 3。空闲但权限检查失败退出 2，按 error 排查 |
 | launch_failed / process_exited | 检查解释器、项目目录、配置模块、进程权限和退出码 |
 | startup_timeout / startup_pending | 保留启动器 PID，使用 guide --wait-ready 60 续查 |
 | startup_lock_unavailable / invalid_pending_pid | 核对并发调用、目录写权限和待确认记录 |
@@ -152,7 +158,7 @@ $run = '替换为真实ID'
 
 Windows 下项目含 `src/interaction/NTEInteraction.py` 时，`run-task`、`run-code` 及对应的 `call` 默认检查 `HTGame.exe`。其他项目提交时也可显式传 `--target-exe` 指定进程。CLI 在截图前和取得新帧后检查权限。权限不足或无法核实返回 `input_permissions_failed`，两次检测间游戏 PID 改变返回 `target_pid_changed`。两种情况均退出 2，`submitted=false`，先核对进程与窗口，禁止自动重投。
 
-`guide`、`shot`、`warmup`、状态查询和服务启动不要求游戏输入权限。只有已核实不会向游戏发键或点击的只读脚本、仅启动游戏的入口才可声明 `--no-game-input`。这是调用方声明，CLI 不会隔离脚本。进入登录或游戏操作前须另做目标权限预检，禁止用该选项绕过失败的输入检查。
+`guide`、`shot`、`warmup` 和状态查询不要求游戏输入权限。只有已核实不会向游戏发键或点击的只读脚本、仅启动游戏的入口才可在 `start` 和相应脚本命令中声明 `--no-game-input`。这是调用方声明，CLI 不会隔离脚本。进入登录或游戏操作前须另做目标权限预检，禁止用该选项绕过失败的输入检查。
 
 仅对本轮 start 创建的独占实例，在拿到终态且确认无人使用时执行 `close --expected-pid PID --expected-latest ID`，空记录用点号。工具核对本地启动凭据、在线连接的创建时间、最新回执和空闲状态，再请求宿主 exit_process。关闭前检查不能替代服务端互斥。超时只查 guide，不重复关闭。
 
