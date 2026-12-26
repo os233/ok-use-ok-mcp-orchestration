@@ -52,6 +52,13 @@ def add_wait_options(parser):
     )
 
 
+def add_input_options(parser):
+    target = parser.add_mutually_exclusive_group()
+    target.add_argument("--target-exe", help="提交前核对 Windows 目标进程权限, ok-nte 默认 HTGame.exe")
+    target.add_argument("--no-game-input", action="store_true",
+                        help="仅用于已核实不向游戏发输入的只读探针或启动流程")
+
+
 def build_parser():
     parser = argparse.ArgumentParser(description="ok-script MCP orchestration CLI")
     parser.add_argument("--project", default=".", help="目标项目仓库根目录")
@@ -101,6 +108,7 @@ def build_parser():
     sub.add_parser("shot", help="截图落盘并打印来源与尺寸")
 
     call = sub.add_parser("call", help="调用 MCP 工具")
+    add_input_options(call)
     call.add_argument("tool")
     call.add_argument("args", nargs="?", default=None, help="JSON 参数对象")
     call.add_argument("--args-file", help="从 UTF-8 JSON 文件读取参数对象")
@@ -110,6 +118,7 @@ def build_parser():
     add_wait_options(wait)
     for name, help_text in (("run-task", "提交 Task 文件"), ("run-code", "提交探针文件")):
         run = sub.add_parser(name, help=help_text)
+        add_input_options(run)
         run.add_argument("file_path")
         run.add_argument("--expected-pid", type=int, help="委派预检确认的服务 PID")
         run.add_argument("--expected-latest", help="预检时最新 run ID, 空记录用点号")
@@ -1367,8 +1376,20 @@ def main(argv=None):
         return run_online(client, root, args, preparsed=preparsed)
 
 
+def submission_target(root, args, tool):
+    if tool not in ("run_task", "run_code") or args.no_game_input:
+        return None
+    if args.target_exe:
+        return args.target_exe
+    if sys.platform == "win32" and (root / "src/interaction/NTEInteraction.py").is_file():
+        return "HTGame.exe"
+    return None
+
+
 def prepare_submission(client, root, args, tool, artifact_dir):
     pid = client.connection["pid"]
+    target = submission_target(root, args, tool)
+    target_pid = None
     anchor = getattr(args, "expected_latest", None)
     expected = getattr(args, "expected_pid", None)
     report = {"pid": pid, "capture_ready": False, "submitted": False}
@@ -1380,6 +1401,14 @@ def prepare_submission(client, root, args, tool, artifact_dir):
             latest = runs["latest_run"]
             if not expected or expected != pid or anchor != (latest["run_id"] if latest else "."):
                 return {"reason": "handoff_mismatch"}
+        if target and (not report.get("attempts") or report["capture_ready"]):
+            permissions = input_permissions(pid, target)
+            report["input_permissions"] = permissions
+            if not permissions["ready"]:
+                return {**report, "reason": "input_permissions_failed"}
+            if target_pid is not None and target_pid != permissions["target_pid"]:
+                return {**report, "reason": "target_pid_changed"}
+            target_pid = permissions["target_pid"]
         if tool == "reload_tasks" or report["capture_ready"] or report.get("attempts") == 3:
             return report
         report["attempts"] = report.get("attempts", 0) + 1

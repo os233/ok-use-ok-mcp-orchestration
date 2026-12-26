@@ -100,11 +100,12 @@ $run = '替换为真实ID'
 执行任务需要可用的项目 MCP。提交前先做在线预检和空闲核对。未带 `--check-mcp` 的 `preflight` 与 `assert-idle` 只检查本地记录，不能证明服务在线或空闲。
 
 ```powershell
-.\.venv\Scripts\python.exe $cli --project . preflight --check-mcp
+.\.venv\Scripts\python.exe $cli --project . preflight --check-mcp --target-exe HTGame.exe
+if ($LASTEXITCODE -ne 0) { throw 'Input preflight failed' }
 .\.venv\Scripts\python.exe $cli --project . assert-idle --check-mcp
 ```
 
-`--check-mcp` 复核在线实例、工具列表和活跃 ID。`assert-idle` 还可加 `--run-id` 额外核对指定任务。这些检查无法锁住其他客户端或桌面，提交前仍需确认唯一窗口与画面。
+以上为 Windows 异环实测示例。其他游戏换成实际进程名。确认 `input_permissions.ready=true` 和目标 PID 匹配后再交接。`assert-idle` 还可加 `--run-id` 额外核对指定任务。提交前的自动复查范围及只读、启动游戏流程见[输入权限与本轮退出](references/mcp-client.md#输入权限与本轮退出)。
 
 以下三条命令只选一条。先核对授权范围、任务 ID 和文件内容。PowerShell 5.1 建议用 `--args-file` 传 JSON。
 

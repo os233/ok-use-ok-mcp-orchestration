@@ -5,7 +5,8 @@
 ```powershell
 $cli = Join-Path $HOME '.codex\skills\ok-use-ok-mcp-orchestration\scripts\mcp_cli.py'
 .\.venv\Scripts\python.exe $cli --project . preflight
-.\.venv\Scripts\python.exe $cli --project . preflight --check-mcp
+.\.venv\Scripts\python.exe $cli --project . preflight --check-mcp --target-exe HTGame.exe
+if ($LASTEXITCODE -ne 0) { throw 'Input preflight failed' }
 .\.venv\Scripts\python.exe $cli --project . tools
 .\.venv\Scripts\python.exe $cli --project . tasks --grep Anomaly
 .\.venv\Scripts\python.exe $cli --project . assert-idle --check-mcp
@@ -53,7 +54,7 @@ $cli = Join-Path $HOME '.codex\skills\ok-use-ok-mcp-orchestration\scripts\mcp_cl
 
 ### WGC 捕获与提权
 
-目标以管理员权限（高完整性）运行时，非提权 MCP 的 WGC 捕获可能报 `Selected capture method is not supported`。核实权限差异并获得提权授权后，通过管理员终端或 ok-use 的 `launch(elevated=True)` 启动同项目 MCP。重新运行 `preflight --check-mcp` 核实实例，再用 `shot` 和 ok-use 实时截图核对目标画面。
+游戏已提升、MCP 未提升时，WGC 可能正常截图，但后台输入仍会被 Windows 拒绝。先核对实际服务的 PID 和归属。仅在获授权且旧实例已退出时，用权限匹配的服务重新运行 `preflight --check-mcp --target-exe HTGame.exe` 核实权限与窗口，再做截图检查。
 
 冷启动时设备线程可能尚未设置 capture_method，服务已在线也会报上述错误。启动后需在空闲核对通过后再用 `warmup` 确认截图：最多请求三次，间隔 0.5 秒，仅接受非缓存、尺寸有效且已落盘的新帧；未空闲或三次均失败时返回非零且 `submitted=false`。失败先查 guide、窗口和权限。只重试截图，不自动重投任务。
 
@@ -148,6 +149,10 @@ $run = '替换为真实ID'
 ## 输入权限与本轮退出
 
 在 Windows 使用 `preflight --check-mcp --target-exe HTGame.exe` 核对唯一目标及 MCP 进程的令牌提升状态。需要宿主的 psutil 和 pywin32。找不到进程、多实例、查询失败或目标已提升而服务未提升时禁止交接。沙箱进程列表可能不完整，先在实际桌面核对。通过不保证窗口接收输入。
+
+Windows 下项目含 `src/interaction/NTEInteraction.py` 时，`run-task`、`run-code` 及对应的 `call` 默认检查 `HTGame.exe`。其他项目提交时也可显式传 `--target-exe` 指定进程。CLI 在截图前和取得新帧后检查权限。权限不足或无法核实返回 `input_permissions_failed`，两次检测间游戏 PID 改变返回 `target_pid_changed`。两种情况均退出 2，`submitted=false`，先核对进程与窗口，禁止自动重投。
+
+`guide`、`shot`、`warmup`、状态查询和服务启动不要求游戏输入权限。只有已核实不会向游戏发键或点击的只读脚本、仅启动游戏的入口才可声明 `--no-game-input`。这是调用方声明，CLI 不会隔离脚本。进入登录或游戏操作前须另做目标权限预检，禁止用该选项绕过失败的输入检查。
 
 仅对本轮 start 创建的独占实例，在拿到终态且确认无人使用时执行 `close --expected-pid PID --expected-latest ID`，空记录用点号。工具核对本地启动凭据、在线连接的创建时间、最新回执和空闲状态，再请求宿主 exit_process。关闭前检查不能替代服务端互斥。超时只查 guide，不重复关闭。
 

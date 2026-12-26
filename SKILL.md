@@ -7,6 +7,8 @@ description: 在 ok-nte 等 ok-script 项目中协调 ok-use 窗口观察与 MCP
 
 同一窗口同一时间只交给一方输入。两套工具的会话、帧和坐标各自独立。只使用可见 UI、系统输出和普通输入。遵守当前项目约定和用户对后台、资源消耗及操作范围的限制。
 
+**Windows 后台实测前先查输入权限。** 游戏启动后、首次交互前，用 `preflight --check-mcp --target-exe HTGame.exe`（其他游戏换实际进程名）核对发键的 MCP 服务与目标窗口。只有退出码为 0、`input_permissions.ready=true` 且 `target_pid` 与窗口所属 PID 一致才能继续。服务或游戏重启、切换输入工具后重新核对。截图成功和服务空闲均不能证明可以发键。失败时保持只读，不试按、不自动提权、不切前台。
+
 ## 一句话复盘
 
 “上次为什么失败”“比较几轮执行”“暂停实机，复盘一下”先按 ID 执行 `mcp_cli.py --project . audit ID1 ID2`。多轮先核对 `same_source`，再根据 `alert_windows` 对齐告警和业务阶段。相同脚本不能证明插件与配置一致。结果只来自本机文件，无需在线服务。没有回执时先用 recover 找候选并核对归属。需要文档再用 retro-init。按[失败分类与复盘](references/retro.md)区分执行器、业务结果和清理证据。站点、战斗、倒计时等业务比较交给对应项目技能，不能用 MCP 总时间代替战斗时间。
@@ -39,7 +41,7 @@ description: 在 ok-nte 等 ok-script 项目中协调 ok-use 窗口观察与 MCP
 
 1. 确认可信项目、解释器、GUI 与授权范围。先运行 `guide`。只读检查、恢复已有运行 ID 或仅要求等待时，不启动进程。
 2. 仅在确认需要启动且状态为 `offline` 时运行 `start --wait-ready 60`。测轴使用配套 workflow 的 start 注入预设，两个入口选一个。已有实例、失联或无法核实状态时停止新建。
-3. 核对 `started`、`launcher_pid`、`pid`、`idle` 和 `submitted=false`。运行 `warmup` 确认同一 PID 的 `capture_ready=true` 和 `cached=false`，再做在线预检和窗口确认。提交 run-task、run-code 前自动复核新帧，失败时不提交。普通 shot 仍可查看运行中缓存。超时只查 guide，不自动重启、重投或清理其他实例。交接时说明哪个进程由本轮创建。见[启动诊断](references/mcp-client.md)。
+3. 核对 `started`、`launcher_pid`、`pid`、`idle` 和 `submitted=false`。仅启动服务可到此结束。准备实测时先做目标权限预检，再运行 `warmup` 确认同一 PID 的 `capture_ready=true` 和 `cached=false`。普通 shot 仍可查看运行中缓存。超时只查 guide，不自动重启、重投或清理其他实例。交接时说明哪个进程由本轮创建。见[启动诊断](references/mcp-client.md)。
 
 ## 先理解一句话目标
 
@@ -71,7 +73,7 @@ description: 在 ok-nte 等 ok-script 项目中协调 ok-use 窗口观察与 MCP
 > 仅只读观察时，完成步骤 1 确认现场与报告结果后即可结束；以下在线预检、任务提交、探针与恢复步骤仅适用于已获授权的执行场景。
 
 1. **确认现场**。记录目标项目、版本、窗口、初始场景和预期可见变化。`get_status` 看 ok-use 服务，`list_windows` 定位目标，`inspect_window` 判断是否有可读控件。游戏优先指定窗口截图。若只能看到另一会话或画面不可信，停止输入。
-2. **核对空闲**。运行 `preflight --check-mcp`。需要交接输入时紧接着核对 `assert-idle --check-mcp`，已知本轮 ID 时加 `--run-id`。原生工具也需核对当前实例与全部相关记录。离线快照或单条成功记录不足以判断空闲。确认没有其他项目或 GUI 任务在操作同一窗口。
+2. **核对权限与空闲**。按上面的目标权限预检确认可以输入，再运行 `assert-idle --check-mcp`，已知本轮 ID 时加 `--run-id`。原生工具同样要核对实际发键进程的权限和全部相关记录。确认没有其他项目或 GUI 任务在操作同一窗口。
 3. **选择一次操作**。探针用 `run_code`，已注册任务改动用 `reload_tasks`，合规入口文件用 `run_task`。三者共用独占执行器，可能中止已有的一次性任务。提交后记下 `run_id`，查询 `get_run_status`。重载成功后还要验证实际行为。
 4. **等待并交接**。按下表处理。需要中止时仅对有权停止的任务请求 `stop_task`，随后继续确认终态。输入前复核当前界面，恢复时每次只做结果可判定的一步。
 5. **验收**。分别报告执行终态、可见业务结果、恢复状态和未覆盖项。拿任务前后的实时画面与日志交叉核对。`cached=true` 或任务成功本身都不足以证明领奖、扣费或导航成功。需要留档时用 [本地复盘](references/retro.md)。
@@ -85,4 +87,4 @@ description: 在 ok-nte 等 ok-script 项目中协调 ok-use 窗口观察与 MCP
 
 不输出或提交连接凭据、账号、完整本机路径、原始日志和截图。探针源码和末尾表达式的结果会保存在本机，避免写入秘密。
 
-Windows 实测预检加 `--target-exe HTGame.exe`（其他项目用实际进程名）。本轮独占实例确认空闲后用 `close --expected-pid PID --expected-latest ID`，详见[输入权限与本轮退出](references/mcp-client.md#输入权限与本轮退出)。
+CLI 会在 Windows 的 ok-nte 项目中自动复查输入权限。仅只读探针或启动游戏时，见[输入权限与本轮退出](references/mcp-client.md#输入权限与本轮退出)。本轮独占实例确认空闲后用 `close --expected-pid PID --expected-latest ID`。

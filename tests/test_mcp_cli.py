@@ -636,6 +636,85 @@ class TestMcpCli(unittest.TestCase):
         self.enterContext(patch.object(mcp_cli, "load_mcpx", return_value=client))
         return directory, client, ["--project", str(root)]
 
+    def _nte_project(self):
+        directory, client, args = self._project()
+        root = directory.parents[1]
+        marker = root / "src/interaction/NTEInteraction.py"
+        marker.parent.mkdir(parents=True)
+        marker.touch()
+        (root / "entry.py").write_text("pass")
+        frame = directory / "frame.png"
+        frame.write_bytes(b"frame")
+        client.call.side_effect = lambda tool, *a, **kw: (
+            {"path": str(frame), "cached": False, "width": 1920, "height": 1080}
+            if tool == "screenshot" else {"run_id": "new", "state": "queued"}
+        )
+        self.enterContext(patch.object(mcp_cli.sys, "platform", "win32"))
+        return client, args
+
+    def test_nte_submission_denies_input_before_capture(self):
+        client, args = self._nte_project()
+        denied = {"target_pid": 11, "service_elevated": False, "target_elevated": True,
+                  "ready": False}
+        for command in (["run-task", "entry.py", "--force"], ["run-code", "entry.py"],
+                        ["call", "run_task"], ["call", "run_code"]):
+            with self.subTest(command=command), patch.object(
+                mcp_cli, "input_permissions", return_value=denied
+            ) as check:
+                rc, out = self._run_cli(args + command)
+                self.assertEqual(rc, 2)
+                self.assertFalse(json.loads(out)["submitted"])
+                self.assertEqual(json.loads(out)["input_permissions"], denied)
+                check.assert_called_once_with(41, "HTGame.exe")
+                client.call.assert_not_called()
+
+    def test_explicit_input_target_is_checked_outside_nte(self):
+        directory, client, args = self._project()
+        (directory / "probe.py").write_text("pass")
+        with patch.object(mcp_cli, "input_permissions", return_value={
+            "ready": False, "reason": "target_not_unique", "matches": 0,
+        }) as check:
+            rc, out = self._run_cli(args + [
+                "run-code", "logs/mcp/probe.py", "--target-exe", "Game.exe",
+            ])
+        self.assertEqual(rc, 2)
+        self.assertEqual(json.loads(out)["reason"], "input_permissions_failed")
+        check.assert_called_once_with(41, "Game.exe")
+        client.call.assert_not_called()
+
+    def test_nte_submission_rechecks_target_after_capture(self):
+        client, args = self._nte_project()
+        ready = {"ready": True, "target_pid": 11}
+        for after in (
+            {"ready": False, "reason": "token_unavailable"},
+            {"ready": False, "reason": "target_not_unique", "matches": 2},
+            {"ready": True, "target_pid": 12},
+            ready,
+        ):
+            with self.subTest(after=after), patch.object(
+                mcp_cli, "input_permissions", side_effect=[ready, after]
+            ):
+                client.call.reset_mock()
+                rc, out = self._run_cli(args + ["run-task", "entry.py"])
+                self.assertEqual(rc, 0 if after == ready else 2)
+                calls = [c.args[0] for c in client.call.call_args_list]
+                if after == ready:
+                    self.assertEqual(calls, ["screenshot", "run_task"])
+                else:
+                    self.assertFalse(json.loads(out)["submitted"])
+                    self.assertEqual(calls, ["screenshot"])
+
+    def test_nte_observation_and_launcher_do_not_require_game_permissions(self):
+        client, args = self._nte_project()
+        with patch.object(mcp_cli, "input_permissions", side_effect=AssertionError):
+            for command in (["warmup"], ["shot"], ["run-code", "entry.py", "--no-game-input"],
+                            ["run-task", "entry.py", "--no-game-input"]):
+                with self.subTest(command=command):
+                    rc, _ = self._run_cli(args + command)
+                    self.assertEqual(rc, 0)
+        self.assertEqual([c.args[0] for c in client.call.call_args_list],
+                         ["screenshot"] * 3 + ["run_code", "screenshot", "run_task"])
+
     def test_done_does_not_hide_another_run(self):
         """A finished target cannot release a window owned by another run."""
         directory, client, args = self._project()
