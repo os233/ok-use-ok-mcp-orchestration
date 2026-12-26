@@ -98,11 +98,21 @@ def restore_one(path, backup, entry):
         tmp.unlink(missing_ok=True)
 
 
-def restore(root, directory, guard):
+def backup_folder(directory, guard):
     if (not isinstance(guard, dict) or not re.fullmatch(r"\.config-[a-f0-9]{32}", guard["folder"])
             or not guard["files"] or not set(guard["files"]).issubset(FILES)):
         raise ValueError("invalid config receipt")
-    folder = directory / guard["folder"]
+    return directory / guard["folder"]
+
+
+def check_access(directory, guard):
+    folder = backup_folder(directory, guard)
+    for name in guard["files"]:
+        plain_file(folder / name)
+
+
+def restore(root, directory, guard):
+    folder = backup_folder(directory, guard)
     results = {}
     for name, entry in guard["files"].items():
         backup = folder / name

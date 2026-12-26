@@ -147,6 +147,9 @@ class TestFocus(LocalCase):
 class TestConfig(LocalCase):
     def setUp(self):
         super().setUp()
+        self.token = self.enterContext(
+            patch.object(cli.close_helper, "elevated", return_value=False)
+        )
         self.device = self.root / "configs/devices.json"
         self.device.parent.mkdir()
         self.original = b'{"selected_exe":["HTGame.exe"],"other":1}\r\n'
@@ -173,15 +176,100 @@ class TestConfig(LocalCase):
               patch.object(cli.subprocess, "Popen", side_effect=launch)):
             return self.call("start", "--no-game-input")
 
-    def close(self, pid=20, replaced=False):
+    def close(self, pid=20, replaced=False, *extra):
         client = Mock(connection={"pid": pid, "process_start_time": 3.5})
+        self.client = client
         client.call.return_value = dict(pid=pid, state="exiting")
         with (patch.object(cli, "load_mcpx", return_value=client),
               patch.object(cli, "checked_runs", return_value=dict(
                   latest_run=None, active_runs=[], unknown_runs=[])),
               patch.object(cli, "is_pid_alive", return_value=replaced),
               patch.object(cli, "recorded_process_alive", return_value=False)):
-            return self.call("close", "--expected-pid", str(pid), "--expected-latest", ".")
+            return self.call("close", "--expected-pid", str(pid), "--expected-latest", ".", *extra)
+
+    def test_close_reenters_once_after_releasing_lock(self):
+        self.token.return_value = True
+        self.start()
+        self.token.side_effect = [False, True, True, True]
+
+        def handoff(root, args, digest):
+            self.client.call.assert_not_called()
+            rc, data = self.close(20, False, "--close-receipt", digest)
+            self.assertEqual(rc, 0)
+            return data
+
+        with patch.object(cli.close_helper, "handoff", side_effect=handoff) as bridge:
+            rc, data = self.close()
+        self.assertEqual(rc, 0)
+        bridge.assert_called_once()
+        self.client.call.assert_called_once()
+        self.assertTrue(data["launcher_elevated"] and data["closer_elevated"])
+        self.assertEqual(self.device.read_bytes(), self.original)
+
+    def test_changed_receipt_cannot_close_and_no_recursive_handoff(self):
+        self.token.return_value = True
+        self.start()
+        receipt = self.logs / ".started.json"
+        digest = guard.digest(receipt.read_bytes())
+        self.token.side_effect = [False, True]
+        with patch.object(cli.close_helper, "handoff", side_effect=AssertionError):
+            rc, data = self.close(20, False, "--close-receipt", digest)
+            self.assertEqual((rc, data["reason"]), (2, "close_handoff_mismatch"))
+            self.client.call.assert_not_called()
+            receipt.write_bytes(receipt.read_bytes() + b" ")
+            rc, data = self.close(20, False, "--close-receipt", digest)
+            self.assertEqual((rc, data["reason"]), (2, "close_receipt_changed"))
+            self.client.call.assert_not_called()
+
+    def test_unknown_permissions_or_unreadable_backup_never_exit(self):
+        self.start()
+        self.token.side_effect = [False, None, True, False, False, False]
+        with (patch.object(cli.close_helper, "handoff", side_effect=AssertionError),
+              patch.object(guard, "check_access", side_effect=PermissionError)):
+            for reason in ("close_permission_unconfirmed", "use_standard_launcher",
+                           "config_backup_inaccessible"):
+                rc, data = self.close()
+                self.assertEqual((rc, data["reason"]), (2, reason))
+                self.client.call.assert_not_called()
+
+    def test_bridge_response_uncertain_never_retries(self):
+        self.token.return_value = True
+        self.start()
+        self.token.side_effect = [False, True]
+        with (patch.object(Path, "is_file", return_value=True),
+              patch.object(sys, "executable", str(self.root / ".venv/Scripts/python.exe")),
+              patch.dict("os.environ", {"MCP_CONNECTION": ""}),
+              patch.object(cli.subprocess, "run", return_value=Mock(
+                  returncode=0, stdout=b'{"closed":true,"submitted":false,"pid":99}')) as run):
+            rc, data = self.close()
+        self.assertEqual((rc, data["reason"]), (2, "close_unconfirmed"))
+        self.assertIsNone(data["closed"])
+        run.assert_called_once()
+        self.client.call.assert_not_called()
+
+    def test_no_override_or_missing_desktop_fallback(self):
+        self.token.return_value = True
+        self.start()
+        self.token.side_effect = [False, True, False, True]
+        with patch.object(cli.subprocess, "run", side_effect=AssertionError):
+            for override in ("other.json", ""):
+                with (patch.dict("os.environ", {"MCP_CONNECTION": override}),
+                      patch.object(Path, "home", return_value=self.root)):
+                    rc, data = self.close()
+                    self.assertEqual((rc, data["reason"]), (2, "matching_launcher_unavailable"))
+                    self.client.call.assert_not_called()
+
+    def test_desktop_without_full_grant_cannot_request_close(self):
+        client = Mock()
+        client.get_status.return_value = {"admin_mode": "prompt", "elevated": True}
+        bridge = Mock()
+        bridge.live_server.return_value = {"elevated": True}
+        api = Mock()
+        api.connect.return_value = client
+        with (patch.dict(sys.modules, {"ok_use.bridge": bridge, "ok_use.client": api}),
+              patch.object(Path, "is_file", return_value=True)):
+            self.assertEqual(cli.close_helper.desktop_close("20", ".", "a" * 64), 3)
+        client.run_command.assert_not_called()
 
     def test_owned_exit_restores_exact_bytes_and_removes_backups(self):
         self.assertEqual(self.start()[0], 0)

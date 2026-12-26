@@ -34,6 +34,7 @@ def _sibling(name):
 
 
 config_guard = _sibling("mcp_config")
+close_helper = _sibling("mcp_close")
 
 
 def _is_positive_finite(value):
@@ -87,6 +88,7 @@ def build_parser():
     close = sub.add_parser("close", help="仅关闭本工具启动且已核对空闲的 MCP")
     close.add_argument("--expected-pid", type=int, required=True)
     close.add_argument("--expected-latest", required=True)
+    close.add_argument("--close-receipt", help=argparse.SUPPRESS)
     idle = sub.add_parser("assert-idle", help="有活跃或未确认的 run 时返回 2")
     idle.add_argument("--run-id", type=run_identifier, help="额外核对指定 run")
     for command in (preflight, idle):
@@ -931,6 +933,9 @@ def launch_once(root, args, pending):
     if args.check_only:
         return {"state": "planned", "next": "start_here", "idle": False,
                 "started": False, "submitted": False, **plan}
+    launcher = close_helper.elevated(os.getpid())
+    if os.name == "nt" and launcher is None:
+        return startup_failure("launcher_permission_unknown")
     guard = None
     if (args.config == "src.config:config"
             and (root / "src/interaction/NTEInteraction.py").is_file()):
@@ -966,7 +971,7 @@ def launch_once(root, args, pending):
             stamp = probe.get("process_start_time")
             if _is_positive_finite(stamp):
                 receipt = pending.with_name(".started.json")
-                owner = {"pid": pid, "start": stamp}
+                owner = {"pid": pid, "start": stamp, "launcher_elevated": launcher}
                 if guard:
                     owner["config_guard"] = guard
                     try:
@@ -991,7 +996,11 @@ def start_service(root, args):
 
 
 def close_owned(root, args):
-    return locked_service(root, args, close=True)
+    result = locked_service(root, args, close=True)
+    if result.get("reason") == "handoff_close":
+        # Release the startup lock before the matching process reacquires it.
+        return close_helper.handoff(root, args, result["digest"])
+    return result
 
 
 def locked_service(root, args, *, close):
@@ -1034,8 +1043,12 @@ def _close_owned(root, args):
     if args.artifact_dir != DEFAULT_ARTIFACT_DIR or not receipt.is_file():
         return {**blocked, "reason": "no_start_receipt"}
     receipt_bytes = receipt.read_bytes()
+    digest = config_guard.digest(receipt_bytes)
+    if args.close_receipt is not None and args.close_receipt != digest:
+        return {**blocked, "reason": "close_receipt_changed"}
     owner = json.loads(receipt_bytes)
     guard = owner.pop("config_guard", None)
+    launcher = owner.pop("launcher_elevated", None)
     pid = args.expected_pid
     with closing(load_mcpx(root)) as client:
         stamp = client.connection.get("process_start_time")
@@ -1046,6 +1059,24 @@ def _close_owned(root, args):
         latest = runs["latest_run"]
         if not idle(runs) or args.expected_latest != (latest["run_id"] if latest else "."):
             return {**blocked, "reason": "busy_or_changed"}
+        caller = close_helper.elevated(os.getpid())
+        if launcher is not None or guard is not None or args.close_receipt is not None:
+            service = close_helper.elevated(pid)
+            if launcher is None:
+                launcher = service
+            if service is None or caller is None or service is not launcher:
+                return {**blocked, "reason": "close_permission_unconfirmed"}
+            if args.close_receipt is not None and not (caller and launcher):
+                return {**blocked, "reason": "close_handoff_mismatch"}
+            if launcher and not caller:
+                return {**blocked, "reason": "handoff_close", "digest": digest}
+            if caller and not launcher:
+                return {**blocked, "reason": "use_standard_launcher"}
+        if guard is not None:
+            try:
+                config_guard.check_access(receipt.parent, guard)
+            except (OSError, TypeError, KeyError, ValueError):
+                return {**blocked, "reason": "config_backup_inaccessible"}
         result = unwrap_payload(client.call("exit_process", {"reason": "owned session complete"}))
         if result.get("pid") != pid or result.get("state") != "exiting":
             return {**blocked, "reason": "exit_unconfirmed"}
@@ -1054,7 +1085,8 @@ def _close_owned(root, args):
         if time.monotonic() >= deadline:
             return {**blocked, "reason": "exit_timeout"}
         time.sleep(0.2)
-    result = {"pid": pid, "closed": True, "submitted": False}
+    result = {"pid": pid, "closed": True, "submitted": False,
+              "launcher_elevated": launcher, "closer_elevated": caller}
     if guard is not None:
         try:
             connection = read_connection_info(root)

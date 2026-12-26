@@ -125,6 +125,21 @@ $run = '替换为真实ID'
 
 `idle=true` 仅说明本次执行器检查空闲。失败的任务也能释放执行器。已知 ID 返回终态时不要重新提交。单条提交不加 `--wait`，立即保存 ID，再单独等待。带 `--wait` 的提交会依次输出提交摘要和等待结果两份 JSON。报告按“已完成的业务结果、运行 ID 与证据、恢复状态、剩余未知”组织。
 
+## 收尾权限
+
+Windows 的 `start` 在启动回执中保存启动进程的提升状态。关闭本轮自建实例时，从原项目的虚拟环境执行一次，PID 使用实际服务 PID，最新 ID 为空时用点号。
+
+```powershell
+.\.venv\Scripts\python.exe $cli --project . close --expected-pid $servicePid --expected-latest $latest
+```
+
+同权限直接执行。普通入口遇到高权限服务时，先核对启动回执、PID、创建时间、服务权限、最新任务和空闲状态。核对通过后释放启动锁，通过已授权的 ok-use 转交固定的关闭命令。接收进程重新加锁，复核回执指纹和上述条件，并在请求退出前验证备份可读。保持原启动权限，退出后再恢复配置。
+
+自动交接仅用于可信项目。使用项目 `.venv\Scripts\python.exe` 和用户目录下 uv 默认安装的 `AppData\Roaming\uv\tools\ok-use\Scripts\python.exe`。要求 ok-use 已在运行并授权 full 模式，且未指定 `MCP_CONNECTION`。不会弹 UAC 或修改权限设置。正常交接的回执含 `via=ok-use`、`caller_elevated=false`、`launcher_elevated=true`、`closer_elevated=true`。
+
+- `matching_launcher_unavailable`、`config_backup_inaccessible` 或权限核对失败时，尚未发退出请求。先确认执行环境和备份可读性。普通服务由高权限入口请求关闭会返回 `use_standard_launcher`，用原来的普通环境重新核对。
+- `closed=null` 或 `close_unconfirmed` 表示未能确认接收进程的结果。只查 `guide`、原 PID、运行记录和配置内容，不自动重发。回执或任务已变时重新确认归属。
+
 ## 配置恢复
 
 只有使用默认 `src.config:config` 启动新 ok-nte 服务时，CLI 才在启动锁内、创建进程前备份已有的 `configs/devices.json` 和 `configs/TracklessRealmTask.json`。它通过 `src/interaction/NTEInteraction.py` 识别项目。`--check-only`、复用已有服务、只读命令不会创建备份。其他文件和自定义配置入口仍需按本轮授权单独处理。

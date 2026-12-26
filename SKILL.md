@@ -13,7 +13,7 @@ description: 在 ok-nte 等 ok-script 项目中协调 ok-use 窗口观察与 MCP
 
 涉及抢焦点、失焦、丢键或多轮统计时，按[焦点监测与离线回放](references/focus.md)操作。先找已有证据，运行 `focus-report 记录目录 --csv 新文件.csv`。新实测用技能的 `monitor` 包住临时任务入口，保留原激活逻辑和缓存。分别报告消息投递、游戏前台事件、其他窗口切换、输入框失焦和字符校验。前台打字需要单独授权，默认只观察。不要为补样本自动重投。
 
-默认配置启动 ok-nte 时，`start` 会自动保护已有的设备与轨外之境配置。核对 `protected_configs`，关闭自建服务后检查 `configs` 和退出码。有冲突保留用户文件和备份，详见[配置恢复](references/mcp-client.md#配置恢复)。
+默认配置启动 ok-nte 时，`start` 会自动保护已有的设备与轨外之境配置。核对 `protected_configs`。用项目虚拟环境执行一次原有 `close` 命令，普通入口会通过已授权的 ok-use 匹配本轮高权限启动进程。核对 `closed`、`launcher_elevated`、`closer_elevated`、`configs` 和退出码。回执不明先查 `guide`，不重发关闭，不降低备份访问限制。详见[收尾权限](references/mcp-client.md#收尾权限)和[配置恢复](references/mcp-client.md#配置恢复)。
 
 ## 一句话复盘
 

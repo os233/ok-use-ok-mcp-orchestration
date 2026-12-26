@@ -19,6 +19,7 @@ spec.loader.exec_module(mcp_cli)
 class TestMcpCli(unittest.TestCase):
     def setUp(self):
         self._orig_cwd = os.getcwd()
+        self.enterContext(patch.object(mcp_cli.close_helper, "elevated", return_value=False))
 
     def tearDown(self):
         os.chdir(self._orig_cwd)
@@ -1022,22 +1023,24 @@ class TestMcpCli(unittest.TestCase):
         self.assertEqual(mcp_cli.filter_tasks(row, "beta"), [])
 
     def test_live_server_discovery_and_override_checks(self):
+        server_module = Mock()
+        self.enterContext(patch.dict("sys.modules", {"ok.core.mcp_server": server_module}))
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             server = {"url": "http://127.0.0.1:8521/mcp", "token": "PRIVATE", "pid": 42}
-            with patch("ok.core.mcp_server.discover_mcp_servers", return_value=[]) as disc:
+            with patch.object(server_module, "discover_mcp_servers", return_value=[]) as disc:
                 with self.assertRaisesRegex(SystemExit, "no_live_instance"):
                     mcp_cli.live_server(root, artifact_dir="custom/mcp")
                 disc.assert_called_once_with(root, artifact_directory="custom/mcp")
 
-            with patch(
-                "ok.core.mcp_server.discover_mcp_servers", return_value=[server, server]
+            with patch.object(
+                server_module, "discover_mcp_servers", return_value=[server, server]
             ):
                 with self.assertRaisesRegex(SystemExit, "ambiguous_instances"):
                     mcp_cli.live_server(root)
 
             other = {**server, "project_directory": str(root.parent)}
-            with patch("ok.core.mcp_server.discover_mcp_servers", return_value=[other]):
+            with patch.object(server_module, "discover_mcp_servers", return_value=[other]):
                 with self.assertRaisesRegex(SystemExit, "project_mismatch"):
                     mcp_cli.live_server(root)
 
@@ -1046,7 +1049,7 @@ class TestMcpCli(unittest.TestCase):
             override.write_text("{bad", encoding="utf-8")
             with (
                 patch.dict(os.environ, {"MCP_CONNECTION": "override.json"}),
-                patch("ok.core.mcp_server.discover_mcp_servers", return_value=[valid]),
+                patch.object(server_module, "discover_mcp_servers", return_value=[valid]),
             ):
                 with self.assertRaisesRegex(SystemExit, "invalid_connection_override"):
                     mcp_cli.live_server(root)
@@ -1054,7 +1057,7 @@ class TestMcpCli(unittest.TestCase):
             override.write_text(json.dumps({**valid, "token": "WRONG"}), encoding="utf-8")
             with (
                 patch.dict(os.environ, {"MCP_CONNECTION": "override.json"}),
-                patch("ok.core.mcp_server.discover_mcp_servers", return_value=[valid]),
+                patch.object(server_module, "discover_mcp_servers", return_value=[valid]),
             ):
                 with self.assertRaisesRegex(SystemExit, "connection_mismatch"):
                     mcp_cli.live_server(root)

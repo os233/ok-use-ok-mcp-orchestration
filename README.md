@@ -4,7 +4,7 @@
 
 只想知道上一次为什么失败？直接看[离线复盘](#离线复盘)。只想确认当前界面？从[只读观察](#只读观察)开始。
 
-排查后台失焦时，见[焦点监测与多轮 CSV](references/focus.md)。已有记录可离线运行 `focus-report`。新启动的 ok-nte 实例会自动保护已有的设备和轨外之境配置，见[自动恢复范围和冲突处理](references/mcp-client.md#配置恢复)。
+排查后台失焦时，见[焦点监测与多轮 CSV](references/focus.md)。已有记录可离线运行 `focus-report`。新启动的 ok-nte 实例会自动保护已有的设备和轨外之境配置。普通权限的 `close` 可以通过已授权的 ok-use 按原启动权限收尾，见[运行条件](references/mcp-client.md#收尾权限)和[自动恢复范围](references/mcp-client.md#配置恢复)。
 
 ## 安装与依赖
 
